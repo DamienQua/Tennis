@@ -3,11 +3,16 @@
 import asyncio
 import logging
 import re
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 import aiohttp
 from bs4 import BeautifulSoup
 from core.models import MatchAnalysisData, PlayerStats
 from core.player_extractor import PlayerExtractor
+from core.tournament_extractor import (
+    _strip_noise_blocks,
+    check_match_prematch_status,
+    extract_match_status_blocks,
+)
 from data_providers.odds_match import odds_match
 from utils.helpers import normalize_text
 
@@ -17,6 +22,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _LIVE_MARKERS = ("in progress", "live now", "live score")
+_DEF_RE = re.compile(r"\b(?:def\.(?=\s|$)|defeated\b)", re.IGNORECASE)
+_SCORE_RE = re.compile(r"(?:\b\d{1,2}-\d{1,2}\b|\bw/o\b|\bwalkover\b|\bret\.)", re.IGNORECASE)
 
 
 def _full_name_variants(player_name: str) -> Tuple[str, ...]:
@@ -60,30 +67,54 @@ def _variants_in_segment(variants: Tuple[str, ...], segment: str) -> bool:
     return False
 
 
-def _extract_match_header_text(html: str) -> str:
-    """Isole le bloc d'en-tête du match en excluant l'historique H2H."""
-    soup = BeautifulSoup(html, "lxml")
-    for h2h_block in soup.find_all(class_="h2h-matches"):
-        h2h_block.decompose()
-    header = soup.find(class_="match-preview-header") or soup.find("h1")
-    if header and header.parent:
-        return header.parent.get_text(" ", strip=True)
-    return soup.get_text(" ", strip=True)[:2000]
+def _extract_outcome_segments(soup: BeautifulSoup) -> Tuple[List[str], List[str]]:
+    """Extrait les blocs candidats de résultat et les textes .match-score sans H2H/sidebars."""
+    blocks = extract_match_status_blocks(soup)
+    candidates: List[str] = []
+    seen: set[str] = set()
+
+    def _add(txt: str) -> None:
+        cleaned = (txt or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+    for txt in (*blocks["header"], *blocks["score"], *blocks["time"]):
+        _add(txt)
+
+    # Cherche aussi un résultat 'def.'/'defeated' dans le contenu principal nettoyé
+    # (couvre le cas d'un résultat adjacent à l'en-tête joueur ou hors match-preview-header)
+    clean_soup = _strip_noise_blocks(soup)
+    for node in clean_soup.find_all(string=_DEF_RE):
+        parent = node.parent
+        for elem in (parent, getattr(parent, "parent", None)):
+            if not elem or elem.name in ("body", "html", "[document]"):
+                continue
+            txt = elem.get_text(" ", strip=True)
+            if txt and len(txt) <= 1000:
+                _add(txt)
+
+    if not candidates:
+        fallback = clean_soup.get_text(" ", strip=True)[:2000]
+        if fallback:
+            _add(fallback)
+
+    return candidates, blocks["score"]
 
 
-def _is_match_live(header_text: str) -> bool:
+def _is_match_live(text: str) -> bool:
     """Détecte si la rencontre est actuellement en cours afin de préserver la CLV pré-match."""
-    low = header_text.lower()
+    low = (text or "").lower()
     return any(marker in low for marker in _LIVE_MARKERS)
 
 
-def _is_void_outcome(header_text: str) -> bool:
+def _is_void_outcome(text: str) -> bool:
     """Détecte un forfait (w/o) ou un abandon avant la fin du 1er set."""
-    low = header_text.lower()
+    low = (text or "").lower()
     if "w/o" in low or "walkover" in low:
         return True
     if "ret." in low or "retired" in low:
-        completed_sets = re.findall(r"\b(?:6-[0-4]|7-[56]|[0-4]-6|[56]-7)\b", header_text)
+        completed_sets = re.findall(r"\b(?:6-[0-4]|7-[56]|[0-4]-6|[56]-7)\b", text)
         return len(completed_sets) == 0
     return False
 
@@ -106,7 +137,6 @@ def _resolve_winner_from_pair(
     seg_before = before[-120:]
     seg_after = after[:120]
 
-    # 1. Correspondance par nom complet / alias (indispensable pour les frères/homonymes)
     a_full_b = _variants_in_segment(_full_name_variants(player_a), seg_before)
     b_full_b = _variants_in_segment(_full_name_variants(player_b), seg_before)
     if a_full_b and not b_full_b:
@@ -116,7 +146,6 @@ def _resolve_winner_from_pair(
     if a_full_b and b_full_b:
         return None
 
-    # 2. Correspondance par initiale + patronyme ('F. Cerundolo' vs 'J. M. Cerundolo')
     a_init_b = _variants_in_segment(_initial_surname_variants(player_a), seg_before)
     b_init_b = _variants_in_segment(_initial_surname_variants(player_b), seg_before)
     if a_init_b and not b_init_b:
@@ -126,7 +155,6 @@ def _resolve_winner_from_pair(
     if a_init_b and b_init_b:
         return None
 
-    # 3. Patronyme seul UNIQUEMENT si les deux joueurs ont des noms de famille distincts
     sur_a, sur_b = _surname(player_a), _surname(player_b)
     if not sur_a or not sur_b or sur_a == sur_b:
         return None
@@ -143,29 +171,61 @@ def _resolve_winner_from_pair(
     return None
 
 
+def _resolve_winner_from_winner_marker(
+    soup: BeautifulSoup, player_a: str, player_b: str
+) -> Optional[str]:
+    """Identifie un vainqueur via une balise DOM dédiée (.winner/.won) lorsque match-score existe."""
+    if not player_a or not player_b:
+        return None
+    clean_soup = _strip_noise_blocks(soup)
+    winner_nodes = clean_soup.find_all(
+        class_=lambda c: bool(c)
+        and any(
+            tok in ("winner", "match-winner", "player-winner", "won")
+            for tok in (c if isinstance(c, list) else str(c).split())
+        )
+    )
+    matched: set[str] = set()
+    for node in winner_nodes:
+        txt = node.get_text(" ", strip=True)
+        resolved = _resolve_winner_from_pair(txt, "", player_a, player_b)
+        if resolved:
+            matched.add(resolved)
+    return next(iter(matched)) if len(matched) == 1 else None
+
+
 def _parse_match_outcome(
     html: str, player_a: str = "", player_b: str = ""
 ) -> Tuple[Optional[str], bool]:
     """Retourne (nom_vainqueur, is_void) si le match est terminé, sinon (None, False)."""
-    header_text = _extract_match_header_text(html)
-    def_match = re.search(
-        r"\b(?:def\.(?=\s|$)|defeated\b)", header_text, flags=re.IGNORECASE
-    )
-    if not def_match:
-        return None, False
+    soup = BeautifulSoup(html or "", "lxml")
+    segments, score_texts = _extract_outcome_segments(soup)
+    combined_score_ctx = " ".join(score_texts)
 
-    before = header_text[:def_match.start()].strip()
-    after = header_text[def_match.end():].strip()
-    is_void = _is_void_outcome(header_text)
+    for seg in segments:
+        def_match = _DEF_RE.search(seg)
+        if not def_match:
+            continue
+        before = seg[:def_match.start()].strip()
+        after = seg[def_match.end():].strip()
+        is_void = _is_void_outcome(f"{seg} {combined_score_ctx}")
 
-    if player_a and player_b:
-        winner = _resolve_winner_from_pair(before, after, player_a, player_b)
-        return (winner, is_void) if winner else (None, False)
+        if player_a and player_b:
+            winner = _resolve_winner_from_pair(before, after, player_a, player_b)
+            if winner:
+                return winner, is_void
+            continue
 
-    winner = _extract_fallback_winner(before[-120:])
-    if not winner:
-        return None, False
-    return winner, is_void
+        winner = _extract_fallback_winner(before[-120:])
+        if winner:
+            return winner, is_void
+
+    if any(_SCORE_RE.search(s) for s in score_texts):
+        marker_winner = _resolve_winner_from_winner_marker(soup, player_a, player_b)
+        if marker_winner:
+            return marker_winner, _is_void_outcome(combined_score_ctx)
+
+    return None, False
 
 
 async def _refresh_clv_for_pending(
@@ -194,7 +254,6 @@ async def _check_single_bet(
                 return False
             html = await resp.text()
 
-        header_text = _extract_match_header_text(html)
         winner, is_void = _parse_match_outcome(
             html, player_a=bet.get("player_a", ""), player_b=bet.get("player_b", "")
         )
@@ -206,7 +265,9 @@ async def _check_single_bet(
             logger.info("Résultat mis à jour : %s -> %s", url, status_lbl)
             return True
 
-        if not _is_match_live(header_text):
+        soup = BeautifulSoup(html, "lxml")
+        is_prematch, _ = check_match_prematch_status(soup, None)
+        if is_prematch:
             await _refresh_clv_for_pending(session, db, bet)
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         logger.warning("Impossible de vérifier %s : %s", url, err)

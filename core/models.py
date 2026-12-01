@@ -34,12 +34,12 @@ class PlayerStats:
     book_odds: float = 0.0
     odds_spread: float = 0.0
 
-    # Traçabilité des sources alimentées (distingue valeur nulle vs donnée absente)
+    # Traçabilité des sources validées (distingue 0 % valide vs N/A ou absence)
     data_sources: Set[str] = field(default_factory=set)
 
     def has_form_stats(self) -> bool:
-        """Indique si des statistiques de forme/surface réelles ont été alimentées."""
-        if self.data_sources:
+        """Indique si des statistiques de forme validées ont été alimentées."""
+        if "activity" in self.data_sources or "point_in_time" in self.data_sources:
             return True
         return any(
             val > 0.0
@@ -48,8 +48,6 @@ class PlayerStats:
                 self.win_pct_last_50,
                 self.win_pct_1y,
                 self.win_pct_career,
-                self.win_pct_1y_surface,
-                self.win_pct_career_surface,
             )
         )
 
@@ -101,7 +99,7 @@ class MatchAnalysisData:
         return self.player_a if index == 0 else self.player_b
 
     def has_sufficient_stats(self) -> bool:
-        """Vérifie que les deux joueurs disposent de statistiques sources avant tout signal."""
+        """Vérifie que les deux joueurs disposent de statistiques sources validées."""
         return self.player_a.has_form_stats() and self.player_b.has_form_stats()
 
     def to_summary_line(self) -> str:

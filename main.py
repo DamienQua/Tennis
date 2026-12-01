@@ -359,13 +359,14 @@ async def login(
 
 
 async def fetch_match_previews(session: aiohttp.ClientSession) -> Tuple[np.ndarray, List[str]]:
-    """Récupère les tournois actifs et les liens des matchs du jour avec reprises réseau."""
+    """Récupère les tournois actifs et les liens des matchs (propage 401/403/404)."""
     html = await fetch_with_retry(
         session,
         "https://tennisinsight.com/match-previews/",
         method="GET",
         attempts=3,
         backoff_step=2.0,
+        raise_on_permanent_http=True,
     )
     if not html:
         raise TennisInsightOutageError(

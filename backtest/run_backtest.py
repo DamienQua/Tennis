@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import aiohttp
 import pandas as pd
+from analysis.compare_players import compare_players
 from backtest.backtest_engine import BacktestEngine, print_backtest_summary
 from backtest.point_in_time_stats import PointInTimeStats
 from backtest.tournament_crawler import TournamentCrawler
@@ -53,6 +54,19 @@ def _load_historical_stats(gender: str, data_dir: str = "backtest/data") -> Poin
     return PointInTimeStats(combined)
 
 
+def _apply_historical_elo_and_recompute(
+    match_data: MatchAnalysisData,
+    stats_engine: PointInTimeStats,
+    cutoff_date: pd.Timestamp,
+) -> MatchAnalysisData:
+    """Injecte les ELO historiques résolus et recalcule compare_players à la date de coupure."""
+    pa, pb = match_data.player_a, match_data.player_b
+    pa.elo = stats_engine.get_player_elo_before(pa.name, cutoff_date, match_data.surface)
+    pb.elo = stats_engine.get_player_elo_before(pb.name, cutoff_date, match_data.surface)
+    compare_players(match_data, as_of_date=cutoff_date.strftime("%Y-%m-%d"))
+    return match_data
+
+
 def _log_single_match(match_data: MatchAnalysisData, backtest_res: Any, start: float) -> None:
     elapsed = round(time.perf_counter() - start, 2)
     c_val = backtest_res.match_data.get("confluence", "N/A") if backtest_res else "SKIP"
@@ -76,13 +90,13 @@ async def _analyze_single_match(
         try:
             start = time.perf_counter()
             match_data = await analyze_match(
-                            session,
-                            DEFAULT_HEADERS,
-                            match_url,
-                            [tour_name],
-                            elo_data="",
-                            enforce_prematch=False,
-                        )
+                session,
+                DEFAULT_HEADERS,
+                match_url,
+                [tour_name],
+                elo_data="",
+                enforce_prematch=False,
+            )
             if not match_data:
                 return None
 
@@ -90,13 +104,15 @@ async def _analyze_single_match(
             hist = engine.odds_provider.get_match_odds(
                 pa.name, pb.name, year, gender, tournament=match_data.tournament
             )
+            if not hist:
+                return None
+
             cutoff_date = (
                 pd.to_datetime(hist["date"])
-                if (hist and hist.get("date"))
+                if hist.get("date")
                 else pd.Timestamp(f"{year}-01-01")
             )
-            elo_a = stats_engine.get_player_elo_before(pa.name, cutoff_date, match_data.surface)
-            elo_b = stats_engine.get_player_elo_before(pb.name, cutoff_date, match_data.surface)
+            _apply_historical_elo_and_recompute(match_data, stats_engine, cutoff_date)
 
             backtest_res = engine.process_match_result(
                 match_url,
@@ -105,13 +121,13 @@ async def _analyze_single_match(
                 match_data.tournament,
                 pa.model_odds,
                 pb.model_odds,
-                elo_a=elo_a,
-                elo_b=elo_b,
+                elo_a=pa.elo,
+                elo_b=pb.elo,
                 surface_a=pa.win_pct_career_surface,
                 surface_b=pb.win_pct_career_surface,
                 year=year,
                 gender=gender,
-                match_date=hist.get("date") if hist else None,
+                match_date=hist.get("date"),
             )
             _log_single_match(match_data, backtest_res, start)
             return backtest_res

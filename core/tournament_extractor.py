@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 import re
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 from bs4 import BeautifulSoup
 import jaro
 import numpy as np
@@ -10,6 +10,7 @@ from utils.helpers import parse_english_date
 
 _SIGNED_NUM_RE = re.compile(r"([+\-]?\d+(?:\.\d+)?)")
 _FINISHED_RE = re.compile(r"\b(?:def\.(?=\s|$)|defeated\b)", re.IGNORECASE)
+_SCORE_RE = re.compile(r"(?:\b\d{1,2}-\d{1,2}\b|\bw/o\b|\bwalkover\b|\bret\.)", re.IGNORECASE)
 _LIVE_MARKERS = ("in progress", "live now", "live score")
 _ISO_UTC_RE = re.compile(
     r"\b(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})(?::\d{2})?\s*(?:Z|UTC|GMT)\b",
@@ -41,20 +42,71 @@ def _extract_signed_float(text: str) -> Optional[float]:
         return None
 
 
-def _extract_header_text_without_h2h(soup: Optional[BeautifulSoup]) -> str:
-    if not soup:
-        return ""
+def _strip_noise_blocks(soup: BeautifulSoup) -> BeautifulSoup:
+    """Retourne un clone nettoyé des blocs H2H, navigation et sidebars (autres matchs)."""
     clone = BeautifulSoup(str(soup), "lxml")
-    for h2h_block in clone.find_all(class_="h2h-matches"):
-        h2h_block.decompose()
-    header = clone.find(class_="match-preview-header") or clone.find("h1")
-    if header and header.parent:
-        return header.parent.get_text(" ", strip=True)
-    return clone.get_text(" ", strip=True)[:2500]
+    for tag in clone.find_all(["nav", "aside", "script", "style"]):
+        tag.decompose()
+    for blk in clone.find_all(class_="h2h-matches"):
+        blk.decompose()
+    for blk in clone.find_all(
+        class_=lambda c: bool(c) and "sidebar" in " ".join(c if isinstance(c, list) else [c]).lower()
+    ):
+        blk.decompose()
+    return clone
+
+
+def extract_match_status_blocks(
+    soup: Optional[BeautifulSoup],
+) -> Dict[str, List[str]]:
+    """Extrait les textes dédiés (match-time, match-score, en-tête match) sans le bruit latéral."""
+    blocks: Dict[str, List[str]] = {
+        "time": [],
+        "score": [],
+        "header": [],
+    }
+    if not soup:
+        return blocks
+
+    clone = _strip_noise_blocks(soup)
+
+    for el in clone.find_all(class_="match-time"):
+        txt = el.get_text(" ", strip=True)
+        if txt:
+            blocks["time"].append(txt)
+
+    for el in clone.find_all(class_="match-score"):
+        txt = el.get_text(" ", strip=True)
+        if txt:
+            blocks["score"].append(txt)
+
+    header_classes = ("match-preview-header", "match-header", "match-result", "match-summary")
+    seen_headers: set[str] = set()
+    for cls_name in header_classes:
+        for el in clone.find_all(class_=cls_name):
+            for candidate in (el, el.parent):
+                if not candidate or candidate.name in ("body", "html", "[document]"):
+                    continue
+                txt = candidate.get_text(" ", strip=True)
+                if txt and len(txt) <= 1000 and txt not in seen_headers:
+                    seen_headers.add(txt)
+                    blocks["header"].append(txt)
+
+    # Ajoute aussi le parent compact de match-time / match-score (peut porter un résultat adjacent)
+    for cls_name in ("match-score", "match-time"):
+        for el in clone.find_all(class_=cls_name):
+            parent = el.parent
+            if parent and parent.name not in ("body", "html", "[document]"):
+                txt = parent.get_text(" ", strip=True)
+                if txt and len(txt) <= 1000 and txt not in seen_headers:
+                    seen_headers.add(txt)
+                    blocks["header"].append(txt)
+
+    return blocks
 
 
 def _parse_scheduled_utc(text: str, now_utc: datetime) -> Optional[datetime]:
-    """Extrait l'horaire programmé UTC/GMT depuis l'en-tête TennisInsight s'il est présent."""
+    """Extrait l'horaire programmé UTC/GMT depuis le bloc horaire TennisInsight."""
     iso_m = _ISO_UTC_RE.search(text)
     if iso_m:
         try:
@@ -179,7 +231,6 @@ class TournamentExtractor:
             if not left_items or not right_items:
                 return [0, 0]
 
-            # 1. Priorité aux lignes explicitement marquées comme cotes moneyline ($ ou 'odds')
             for l_txt, r_txt in zip(left_items, right_items):
                 l_low, r_low = l_txt.lower(), r_txt.lower()
                 is_odds = ("$" in l_txt and "$" in r_txt) or (
@@ -192,7 +243,6 @@ class TournamentExtractor:
                     if l_val is not None and r_val is not None and l_val > 1.0 and r_val > 1.0:
                         return cls._compare_lower_is_fav(l_val, r_val)
 
-            # 2. Dernier <li> : handicap de sets (+1.5 vs -1.5), cotes décimales, ou probabilité (%)
             l_last, r_last = left_items[-1], right_items[-1]
             l_val = _extract_signed_float(l_last)
             r_val = _extract_signed_float(r_last)
@@ -202,8 +252,6 @@ class TournamentExtractor:
             if "%" in l_last and "%" in r_last:
                 return [1, 0] if l_val > r_val else [0, 1]
 
-            # Pour handicap (+1.5 vs -1.5), cotes décimales (2.72 vs 1.50) et US (+170 vs -200) :
-            # la valeur numérique la plus basse désigne le favori.
             return cls._compare_lower_is_fav(l_val, r_val)
         except (ValueError, IndexError, AttributeError):
             return [0, 0]
@@ -214,21 +262,44 @@ class TournamentExtractor:
         soup_overview: Optional[BeautifulSoup],
         now_utc: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
-        """Vérifie que la rencontre n'est ni terminée, ni en cours, ni après l'horaire GMT annoncé."""
+        """Distingue avant-match, commencé/terminé et statut inconnu (refusé par défaut)."""
         current_utc = now_utc or datetime.now(timezone.utc)
+        all_times: List[str] = []
+        all_scores: List[str] = []
+        all_headers: List[str] = []
+
         for soup in (soup_main, soup_overview):
-            header_text = _extract_header_text_without_h2h(soup)
-            if not header_text:
-                continue
-            if _FINISHED_RE.search(header_text):
+            blocks = extract_match_status_blocks(soup)
+            all_times.extend(blocks["time"])
+            all_scores.extend(blocks["score"])
+            all_headers.extend(blocks["header"])
+
+        # 1. Score présent dans .match-score -> match terminé (ou déjà engagé avec score)
+        for score_txt in all_scores:
+            if _SCORE_RE.search(score_txt):
                 return False, "match_finished"
-            low = header_text.lower()
+
+        # 2. Résultat explicite 'def.' / 'defeated' dans l'en-tête match
+        for txt in (*all_headers, *all_times):
+            if _FINISHED_RE.search(txt):
+                return False, "match_finished"
+
+        # 3. Marqueurs live
+        for txt in (*all_times, *all_scores, *all_headers):
+            low = txt.lower()
             if any(marker in low for marker in _LIVE_MARKERS):
                 return False, "match_live"
-            scheduled = _parse_scheduled_utc(header_text, current_utc)
-            if scheduled is not None and current_utc >= scheduled:
-                return False, f"match_started ({scheduled.strftime('%Y-%m-%d %H:%M UTC')})"
-        return True, "prematch"
+
+        # 4. Horaire programmé (.match-time prioritaire, puis en-tête match)
+        for txt in (*all_times, *all_headers):
+            scheduled = _parse_scheduled_utc(txt, current_utc)
+            if scheduled is not None:
+                if current_utc >= scheduled:
+                    return False, f"match_started ({scheduled.strftime('%Y-%m-%d %H:%M UTC')})"
+                return True, "prematch"
+
+        # 5. Aucun horaire ni statut identifiable -> refuser le statut inconnu
+        return False, "status_unknown"
 
 
 extract_tournament_slug = TournamentExtractor.extract_tournament_slug

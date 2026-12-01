@@ -1,13 +1,64 @@
-"""Fournisseur de cotes historiques Tennis-Data.co.uk avec indexation O(1) et désambiguïsation."""
+"""Fournisseur de cotes historiques Tennis-Data.co.uk avec indexation O(1) et filtres stricts."""
 
 import logging
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import jaro
 import pandas as pd
 from utils.helpers import normalize_text
 
 logger = logging.getLogger(__name__)
+
+_TOURNAMENT_STOPWORDS: Set[str] = {
+    "atp",
+    "wta",
+    "open",
+    "cup",
+    "tour",
+    "championships",
+    "championship",
+    "international",
+    "series",
+    "masters",
+    "slam",
+    "tennis",
+    "men",
+    "women",
+    "250",
+    "500",
+    "1000",
+    "the",
+}
+
+_TOURNAMENT_SYNONYMS: Tuple[Set[str], ...] = (
+    {"roland garros", "french open"},
+    {"turin", "atp finals", "masters cup", "wtf", "nitto atp finals"},
+    {"indian wells", "bnp paribas open"},
+)
+
+_ROUND_CANONICAL_MAP: Dict[str, str] = {
+    "f": "final",
+    "final": "final",
+    "the final": "final",
+    "sf": "semifinals",
+    "semi": "semifinals",
+    "semifinal": "semifinals",
+    "semifinals": "semifinals",
+    "qf": "quarterfinals",
+    "quarter": "quarterfinals",
+    "quarterfinal": "quarterfinals",
+    "quarterfinals": "quarterfinals",
+    "rr": "round robin",
+    "round robin": "round robin",
+    "r16": "4th round",
+    "4th round": "4th round",
+    "r32": "3rd round",
+    "3rd round": "3rd round",
+    "r64": "2nd round",
+    "2nd round": "2nd round",
+    "r128": "1st round",
+    "1st round": "1st round",
+}
 
 
 class HistoricalOddsProvider:
@@ -98,18 +149,44 @@ class HistoricalOddsProvider:
         return matches
 
     @staticmethod
-    def _tournament_similarity(query_tour: str, row_tour: str) -> float:
+    def _meaningful_tokens(text: str) -> Set[str]:
+        norm = normalize_text(text).replace("-", " ")
+        return {
+            tok
+            for tok in norm.split()
+            if len(tok) >= 3 and not tok.isdigit() and tok not in _TOURNAMENT_STOPWORDS
+        }
+
+    @classmethod
+    def _tournament_similarity(cls, query_tour: str, row_tour: str) -> float:
         q_norm = normalize_text(query_tour)
         r_norm = normalize_text(row_tour)
         if not q_norm or not r_norm:
             return 0.0
-        if q_norm in r_norm or r_norm in q_norm:
+        if q_norm == r_norm:
             return 1.0
-        q_tokens = {tok for tok in q_norm.split() if len(tok) >= 3}
-        r_tokens = {tok for tok in r_norm.split() if len(tok) >= 3}
+
+        for syn_group in _TOURNAMENT_SYNONYMS:
+            q_hit = any(alias in q_norm for alias in syn_group)
+            r_hit = any(alias in r_norm for alias in syn_group)
+            if q_hit and r_hit:
+                return 0.95
+
+        q_tokens = cls._meaningful_tokens(q_norm)
+        r_tokens = cls._meaningful_tokens(r_norm)
         if q_tokens and r_tokens and (q_tokens & r_tokens):
-            return 0.9
+            return 0.90
+
+        if q_tokens and r_tokens:
+            q_clean = " ".join(sorted(q_tokens))
+            r_clean = " ".join(sorted(r_tokens))
+            return float(jaro.jaro_winkler_metric(q_clean, r_clean))
         return float(jaro.jaro_winkler_metric(q_norm, r_norm))
+
+    @staticmethod
+    def _canonical_round(round_text: str) -> str:
+        norm = normalize_text(round_text)
+        return _ROUND_CANONICAL_MAP.get(norm, norm)
 
     @classmethod
     def _disambiguate_matches(
@@ -119,41 +196,43 @@ class HistoricalOddsProvider:
         match_date: Optional[str],
         round_name: Optional[str],
     ) -> Optional[Tuple[pd.Series, bool]]:
-        if len(matches) == 1:
-            return matches[0]
-
+        """Applique strictement tous les filtres fournis, même sur un candidat unique."""
         filtered = list(matches)
+
         if match_date:
             try:
                 target_dt = pd.to_datetime(match_date)
-                date_filtered = [
+                filtered = [
                     item
                     for item in filtered
-                    if abs((pd.to_datetime(item[0].get("Date")) - target_dt).days) <= 3
+                    if pd.notna(item[0].get("Date"))
+                    and abs((pd.to_datetime(item[0].get("Date")) - target_dt).days) <= 3
                 ]
-                if date_filtered:
-                    filtered = date_filtered
             except (ValueError, TypeError):
-                pass
+                return None
+            if not filtered:
+                return None
 
-        if len(filtered) > 1 and tournament:
+        if tournament:
             scored = [
                 (cls._tournament_similarity(tournament, str(item[0].get("Tournament", ""))), item)
                 for item in filtered
             ]
-            best_score = max(score for score, _ in scored)
-            if best_score >= 0.75:
-                filtered = [item for score, item in scored if score >= best_score - 0.05]
+            valid = [(score, item) for score, item in scored if score >= 0.75]
+            if not valid:
+                return None
+            best_score = max(score for score, _ in valid)
+            filtered = [item for score, item in valid if score >= best_score - 0.05]
 
-        if len(filtered) > 1 and round_name:
-            r_low = normalize_text(round_name)
-            round_filtered = [
+        if round_name:
+            target_round = cls._canonical_round(round_name)
+            filtered = [
                 item
                 for item in filtered
-                if r_low and r_low in normalize_text(str(item[0].get("Round", "")))
+                if cls._canonical_round(str(item[0].get("Round", ""))) == target_round
             ]
-            if round_filtered:
-                filtered = round_filtered
+            if not filtered:
+                return None
 
         if len(filtered) == 1:
             return filtered[0]
@@ -176,7 +255,7 @@ class HistoricalOddsProvider:
         match_date: Optional[str] = None,
         round_name: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Retourne les cotes de clôture et le vainqueur réel, ou None si ambigu/introuvable."""
+        """Retourne les cotes de clôture et le vainqueur réel, ou None si contexte incompatible."""
         key = f"{gender.lower()}_{year}"
         data_frame = self._load_dataset(year, gender)
         if data_frame.empty:

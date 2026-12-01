@@ -23,6 +23,7 @@ _EN_MONTHS = {
 }
 _EN_DATE_RE = re.compile(r"^([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})$")
 _MATCH_ID_RE = re.compile(r"/match/(\d+)(?:/|$)")
+_RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
 _CHAR_TRANSLATION = str.maketrans({
     "ł": "l",
     "Ł": "l",
@@ -92,8 +93,13 @@ async def fetch_with_retry(
     data: Any = None,
     attempts: int = 3,
     backoff_step: float = 1.0,
+    raise_on_permanent_http: bool = False,
 ) -> str:
-    """Exécute une requête HTTP asynchrone avec backoff linéaire sur erreurs réseau."""
+    """Exécute une requête HTTP asynchrone avec backoff uniquement sur erreurs transitoires.
+
+    Les erreurs HTTP permanentes (ex. 401/403/404) ne sont jamais réessayées ;
+    si raise_on_permanent_http=True, elles propagent aiohttp.ClientResponseError.
+    """
     method_upper = method.upper()
     for attempt in range(attempts):
         try:
@@ -107,6 +113,15 @@ async def fetch_with_retry(
                     text = await response.text()
                     if text and text.strip():
                         return text
+                elif response.status not in _RETRYABLE_HTTP_STATUSES:
+                    if raise_on_permanent_http:
+                        response.raise_for_status()
+                    return ""
+        except aiohttp.ClientResponseError as err:
+            if raise_on_permanent_http and err.status not in _RETRYABLE_HTTP_STATUSES:
+                raise
+            if err.status not in _RETRYABLE_HTTP_STATUSES:
+                return ""
         except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError, OSError):
             pass
         if attempt < attempts - 1:

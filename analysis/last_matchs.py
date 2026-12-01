@@ -1,6 +1,7 @@
 """Analyse de la forme récente, fatigue et performances selon les cotes."""
 
 import asyncio
+import re
 from typing import List, Optional, Sequence
 import aiohttp
 from bs4 import BeautifulSoup
@@ -11,6 +12,21 @@ from core.models import MatchAnalysisData
 from utils.helpers import DateHelper
 
 __all__ = ["TennisMatchAnalyzer", "TennisDataParser", "last_matchs"]
+
+_NUMERIC_PCT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*%")
+
+
+def _has_valid_win_percentages(
+    soup: Optional[BeautifulSoup], parsed_values: Sequence[float]
+) -> bool:
+    """Distingue un vrai pourcentage numérique (y compris 0%) d'un tableau exclusivement N/A."""
+    if any(val > 0.0 for val in parsed_values):
+        return True
+    if not soup:
+        return False
+    target = soup.find(class_="stats-table") or soup
+    text = target.get_text(" ", strip=True)
+    return bool(_NUMERIC_PCT_RE.search(text))
 
 
 class TennisMatchAnalyzer:
@@ -104,9 +120,9 @@ class TennisMatchAnalyzer:
         nb_matches = self.calculate_matches_last_month(today, act1)
 
         player = match.get_player(last_flag)
-        if raw_all:
+        if _has_valid_win_percentages(act1, raw_all):
             player.data_sources.add("activity")
-        if raw_surf:
+        if _has_valid_win_percentages(surf, raw_surf):
             player.data_sources.add("surface")
 
         player.win_pct_last_10 = win_percentages[0]

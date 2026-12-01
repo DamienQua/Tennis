@@ -2,15 +2,18 @@
 
 from contextlib import contextmanager
 from datetime import datetime
+import logging
 import os
 import sqlite3
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from core.models import MatchAnalysisData
 from core.player_extractor import PlayerExtractor
 from utils.helpers import canonicalize_match_url, extract_match_id, normalize_text, safe_float
+
+logger = logging.getLogger(__name__)
 
 DB_FILE = "tennis_ai.db"
 SQL_DUMP_FILE = "tennis_ai_dump.sql"
@@ -44,19 +47,66 @@ def _normalize_player_name(name: str) -> str:
     return normalize_text(alias)
 
 
+def _split_name_for_matching(norm_name: str) -> Tuple[str, str, bool]:
+    """Retourne (nom_de_famille, prenom_ou_initiale, est_abrege)."""
+    tokens = [tok.strip(".") for tok in norm_name.replace("-", " ").split() if tok.strip(".")]
+    if not tokens:
+        return "", "", False
+    if len(tokens) == 1:
+        return tokens[0], "", True
+    # Format Tennis-Data : "pliskova k" ou "cerundolo j m"
+    if len(tokens[-1]) == 1:
+        idx = len(tokens) - 1
+        while idx > 0 and len(tokens[idx - 1]) == 1:
+            idx -= 1
+        surname = " ".join(tokens[:idx]) if idx > 0 else tokens[0]
+        given = "".join(tokens[idx:])
+        return surname, given, True
+    # Format "k pliskova" / "j m cerundolo" / "karolina pliskova"
+    is_abbrev = len(tokens[0]) == 1
+    if is_abbrev:
+        idx = 0
+        while idx < len(tokens) - 1 and len(tokens[idx]) == 1:
+            idx += 1
+        given = "".join(tokens[:idx])
+        surname = " ".join(tokens[idx:])
+        return surname, given, True
+    return tokens[-1], tokens[0], False
+
+
 def _winner_matches(selected_player: str, winner_name: str) -> bool:
-    """Compare selected_player et winner_name en tolérant accents, alias et initiales."""
+    """Compare strictement deux noms complets ; tolère les initiales uniquement si abrégé."""
     sel_norm = _normalize_player_name(selected_player)
     win_norm = _normalize_player_name(winner_name)
     if not sel_norm or not win_norm:
         return False
-    if sel_norm in win_norm or win_norm in sel_norm:
+
+    sel_clean = " ".join(tok.strip(".") for tok in sel_norm.split() if tok.strip("."))
+    win_clean = " ".join(tok.strip(".") for tok in win_norm.split() if tok.strip("."))
+    if sel_clean == win_clean:
         return True
-    sel_parts = sel_norm.split()
-    win_parts = win_norm.split()
-    if sel_parts and win_parts and sel_parts[-1] == win_parts[-1]:
-        return sel_parts[0][0] == win_parts[0][0]
-    return False
+
+    sel_sur, sel_given, sel_abbrev = _split_name_for_matching(sel_norm)
+    win_sur, win_given, win_abbrev = _split_name_for_matching(win_norm)
+
+    if not sel_sur or not win_sur:
+        return False
+
+    # Deux noms complets : exige même patronyme ET même prénom complet (évite Karolina == Kristyna)
+    if not sel_abbrev and not win_abbrev:
+        return sel_sur == win_sur and sel_given == win_given
+
+    # Au moins une entrée est réellement abrégée : patronyme identique + préfixe d'initiale cohérent
+    if sel_sur != win_sur:
+        return False
+    if not sel_given or not win_given:
+        return True
+    if sel_abbrev and win_abbrev:
+        return sel_given == win_given or sel_given.startswith(win_given) or win_given.startswith(sel_given)
+
+    full_given = win_given if sel_abbrev else sel_given
+    abbr_given = sel_given if sel_abbrev else win_given
+    return full_given.startswith(abbr_given[0])
 
 
 class TennisDatabase:
@@ -69,7 +119,6 @@ class TennisDatabase:
     ) -> None:
         self.db_path = db_path
         self._is_default_db = os.path.abspath(db_path) == os.path.abspath(DB_FILE)
-        # Une base personnalisée (ex: test isolé) ne restaure jamais implicitement le dump de prod
         if dump_path is not None:
             self.dump_path = dump_path
         elif self._is_default_db:
@@ -214,14 +263,27 @@ class TennisDatabase:
             return
         now_iso = datetime.now().isoformat(timespec="seconds")
         rows_to_insert = []
+        seen_urls: Set[str] = set()
+        seen_ids: Set[str] = set()
+
         with open(filepath, "r", encoding="utf-8") as file_handle:
             for raw_line in file_handle:
                 line = raw_line.strip()
                 if not line:
                     continue
                 parsed = cls._parse_legacy_line(line, now_iso)
-                if parsed:
-                    rows_to_insert.append(parsed)
+                if not parsed:
+                    continue
+                canon_url = parsed[0]
+                match_id = extract_match_id(canon_url)
+                if canon_url in seen_urls or (match_id and match_id in seen_ids):
+                    continue
+                if cls._row_exists_in_table(conn, "matches", canon_url):
+                    continue
+                seen_urls.add(canon_url)
+                if match_id:
+                    seen_ids.add(match_id)
+                rows_to_insert.append(parsed)
 
         if rows_to_insert:
             conn.executemany(
@@ -368,7 +430,10 @@ class TennisDatabase:
         canon = canonicalize_match_url(match_url)
         with self._session() as conn:
             row = conn.execute(
-                "SELECT id, selected_player, book_odds, kelly_stake_pct FROM bets WHERE rtrim(match_url, '/') = ?",
+                """
+                SELECT id, player_a, player_b, selected_player, book_odds, kelly_stake_pct
+                FROM bets WHERE rtrim(match_url, '/') = ?
+                """,
                 (canon,),
             ).fetchone()
             if not row:
@@ -378,7 +443,24 @@ class TennisDatabase:
                 status = "Remboursé"
                 profit = 0.0
             else:
-                won = _winner_matches(row["selected_player"], winner_name)
+                sel = row["selected_player"] or ""
+                pa = row["player_a"] or ""
+                pb = row["player_b"] or ""
+                other = pb if _winner_matches(sel, pa) and not _winner_matches(sel, pb) else pa
+
+                match_sel = _winner_matches(sel, winner_name)
+                match_other = bool(other) and _winner_matches(other, winner_name)
+                if match_sel and match_other:
+                    logger.warning(
+                        "Règlement refusé (vainqueur ambigu %r entre %r et %r) : %s",
+                        winner_name,
+                        pa,
+                        pb,
+                        canon,
+                    )
+                    return
+
+                won = match_sel
                 stake = row["kelly_stake_pct"] or 1.0
                 status = "Gagné" if won else "Perdu"
                 profit = (
