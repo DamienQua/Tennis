@@ -3,7 +3,8 @@
 import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from collections.abc import Mapping
+from typing import Any, Dict, List, Optional
 import aiohttp
 from bs4 import BeautifulSoup
 
@@ -16,13 +17,16 @@ from core.database import TennisDatabase
 from core.models import MatchAnalysisData
 from core.player_extractor import extract_player_ids, extract_player_names
 from core.tournament_extractor import (
+    TournamentCatalog,
     check_match_prematch_status,
     determine_tournament_and_surface,
+    parse_tournament_heading,
     parse_player_rankings,
+    tournament_link,
     who_is_favorite,
 )
 from data_providers.elo_matcher import EloMatcher
-from data_providers.odds_match import odds_match, fetch_both_odds
+from data_providers.odds_match import odds_match, update_model_favorite
 from strategy.alpha_strategy import evaluate_alpha_strategy
 from strategy.generate_match_xlsx import generate_match_xlsx
 from utils.helpers import canonicalize_match_url, fetch_with_retry
@@ -97,16 +101,38 @@ async def _fetch_match_soups(
     return None
 
 
+async def _tournament_metadata(session, match_url, tournaments, soup_main):
+    """Relie le match à sa fiche tournoi via le fil d’Ariane de la rencontre."""
+    for anchor in soup_main.select('.breadcrumbs a[href*="/tournament/"]'):
+        link = tournament_link(anchor["href"])
+        if not link:
+            continue
+        if isinstance(tournaments, Mapping):
+            cached = parse_tournament_heading(tournaments.get(link, ""))
+            if cached:
+                return cached
+        page = BeautifulSoup(await fetch_data(session, link), "lxml")
+        for heading in page.select(".breadcrumbs .current"):
+            metadata = parse_tournament_heading(heading.get_text(" ", strip=True))
+            if metadata:
+                return metadata
+        # Le lien porté par le match fait foi. Une fiche illisible ne justifie
+        # pas de reprendre le titre d'une autre entrée du calendrier.
+        return None
+    if isinstance(tournaments, Mapping):
+        return parse_tournament_heading(tournaments.get(match_url, ""))
+    name, surface = determine_tournament_and_surface(match_url, tournaments)
+    return (name, surface) if surface else None
+
+
 def _populate_metadata(
     match: MatchAnalysisData,
-    tournaments: Sequence[str],
+    metadata: tuple[str, str],
     soup_main: BeautifulSoup,
     soup_overview: BeautifulSoup,
 ) -> None:
     """Remplit les métadonnées tournoi, surface, noms et classements."""
-    match.tournament, match.surface = determine_tournament_and_surface(
-        match.match_url, tournaments
-    )
+    match.tournament, match.surface = metadata
     name_a, name_b = extract_player_names(
         soup_main, match.match_url, soup_overview.text
     )
@@ -206,7 +232,7 @@ async def analyze_match(
     session: aiohttp.ClientSession,
     header: dict,
     match_url: str,
-    tournaments: Sequence[str],
+    tournaments: TournamentCatalog,
     elo_data: str,
     db: Optional[TennisDatabase] = None,
     enforce_prematch: bool = True,
@@ -226,15 +252,17 @@ async def analyze_match(
             return None
 
     match = MatchAnalysisData(match_url=canon_url)
-    _populate_metadata(match, tournaments, parsed["soup_main"], parsed["soup_overview"])
+    metadata = await _tournament_metadata(session, canon_url, tournaments, parsed["soup_main"])
+    if metadata is None:
+        logger.warning("Match ignoré : tournoi ou surface non vérifiés pour %s", canon_url)
+        return None
+    _populate_metadata(match, metadata, parsed["soup_main"], parsed["soup_overview"])
     _populate_elo_ratings(elo_data, match)
 
-    odds_future = asyncio.create_task(
-        fetch_both_odds(session, match.player_a.name, match.player_b.name)
-    )
+    await odds_match(match, session=session)
     await _run_analysis_phases(session, header, parsed, match)
     compare_players(match)
-    await odds_match(match, session=session, odds_future=odds_future)
+    update_model_favorite(match)
     compare_indice(match)
     _evaluate_and_record_strategy(match, db)
     await asyncio.to_thread(generate_match_xlsx, match)

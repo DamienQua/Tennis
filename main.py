@@ -11,16 +11,16 @@ import aiohttp
 from aiolimiter import AsyncLimiter
 from bs4 import BeautifulSoup
 from dotenv import dotenv_values
-import numpy as np
 
 from core.analyze_match import analyze_match, clear_session_bets, get_session_bets
 from core.database import TennisDatabase
 from core.match_filter import MatchFilter
 from core.models import MatchAnalysisData
-from data_providers.elo_finder import elo_table
+from core.tournament_extractor import TournamentCatalog, tournament_link
+from data_providers.elo_finder import EloAccessDenied, EloUnavailable, elo_table
 from strategy.email_notifier import send_daily_email
 from strategy.result_settler import update_pending_results
-from utils.helpers import fetch_with_retry
+from utils.helpers import canonicalize_match_url, fetch_with_retry
 
 os.environ.pop("SSLKEYLOGFILE", None)
 os.makedirs("logs", exist_ok=True)
@@ -86,7 +86,7 @@ class MatchProcessor:
         return self.filter.should_process(match_url, self.already_processed)
 
     async def fetch_and_analyze(
-        self, match_url: str, tournaments: Sequence[str], elo_data: str
+        self, match_url: str, tournaments: TournamentCatalog, elo_data: str
     ) -> Optional[MatchAnalysisData]:
         async with self.rate_limit:
             return await analyze_match(
@@ -100,7 +100,7 @@ class MatchProcessor:
     async def process(
         self,
         match_url: str,
-        tournaments: Sequence[str],
+        tournaments: TournamentCatalog,
         elo_data: str,
         max_retries: int = 2,
     ) -> Optional[MatchAnalysisData]:
@@ -358,7 +358,7 @@ async def login(
             await asyncio.sleep(delay)
 
 
-async def fetch_match_previews(session: aiohttp.ClientSession) -> Tuple[np.ndarray, List[str]]:
+async def fetch_match_previews(session: aiohttp.ClientSession) -> Tuple[Dict[str, str], List[str]]:
     """Récupère les tournois actifs et les liens des matchs (propage 401/403/404)."""
     html = await fetch_with_retry(
         session,
@@ -373,11 +373,16 @@ async def fetch_match_previews(session: aiohttp.ClientSession) -> Tuple[np.ndarr
             "Impossible de récupérer match-previews sur TennisInsight."
         )
     soup = BeautifulSoup(html, "lxml")
-    tournaments = np.array([
-        tour.text
-        for tour in soup.find_all(class_="heading-link")
-        if any(keyword in tour.text for keyword in ["ATP", "WTA", "Masters"])
-    ])
+    tournaments = {}
+    for heading in soup.select(".heading-link a[href]"):
+        link = tournament_link(heading["href"])
+        if link:
+            title = heading.get_text(" ", strip=True)
+            tournaments[link] = title
+            panel = heading.find_parent(class_="panel")
+            if panel and len(panel.select(".heading-link")) == 1:
+                for anchor in panel.select(".match-row-link a[href]"):
+                    tournaments[canonicalize_match_url(anchor["href"])] = title
     match_urls = [
         link_row.a["href"]
         for link_row in soup.find_all(class_="match-row-link")
@@ -395,7 +400,7 @@ def determine_elo_data(match_url: str, atp_elo: str, wta_elo: str) -> str:
 
 
 async def _process_single_match(
-    match_url: str, tournaments: Sequence[str], elo_data: str, ctx: BatchContext
+    match_url: str, tournaments: TournamentCatalog, elo_data: str, ctx: BatchContext
 ) -> Optional[str]:
     async with ctx.semaphore:
         match_data = await ctx.processor.process(match_url, tournaments, elo_data)
@@ -412,7 +417,7 @@ async def _process_single_match(
 async def process_matches(
     session: aiohttp.ClientSession,
     session_config: SessionConfig,
-    tournaments: Sequence[str],
+    tournaments: TournamentCatalog,
     match_urls: List[str],
     atp_elo: str = "",
     wta_elo: str = "",
@@ -479,21 +484,21 @@ def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--soft-fail-on-outage",
         action="store_true",
-        help="Quitte proprement (code 0, sans e-mail) en cas de panne 5xx/timeout TennisInsight",
+        help="Quitte proprement (code 0, sans e-mail) en cas de panne temporaire du fournisseur",
     )
     return parser.parse_args(argv)
 
 
-def _handle_outage(err: TennisInsightOutageError, soft_fail: bool) -> None:
+def _handle_outage(err: TennisInsightOutageError | EloUnavailable, soft_fail: bool) -> None:
     if not soft_fail:
         raise err
     logger.warning(
-        "Panne transitoire TennisInsight (%s). Arrêt propre (--soft-fail-on-outage), "
+        "Panne transitoire du fournisseur (%s). Arrêt propre (--soft-fail-on-outage), "
         "aucun e-mail quotidien envoyé.",
         err,
     )
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        print(f"::warning title=TennisInsight indisponible::{err}")
+        print(f"::warning title=Fournisseur indisponible::{err}")
 
 
 async def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -528,8 +533,8 @@ async def main(argv: Optional[Sequence[str]] = None) -> None:
                     )
 
             atp_elo, wta_elo = await asyncio.gather(
-                elo_table("ATP", session=session),
-                elo_table("WTA", session=session),
+                elo_table("ATP"),
+                elo_table("WTA"),
             )
             tournaments, match_urls = await fetch_match_previews(session)
             matchs = await process_matches(
@@ -542,7 +547,7 @@ async def main(argv: Optional[Sequence[str]] = None) -> None:
                 db=db,
                 max_parallel_matches=2,
             )
-    except TennisInsightOutageError as err:
+    except (TennisInsightOutageError, EloUnavailable) as err:
         _handle_outage(err, soft_fail=args.soft_fail_on_outage)
         return
 
@@ -553,4 +558,8 @@ async def main(argv: Optional[Sequence[str]] = None) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except EloAccessDenied as err:
+        logger.error("%s", err)
+        raise SystemExit(1) from None

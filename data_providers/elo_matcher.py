@@ -1,9 +1,8 @@
 """Extraction et appariement des classements ELO par surface."""
 
 from itertools import takewhile
-from typing import List, Tuple
-import jaro
-from core.player_extractor import PlayerExtractor
+from typing import Tuple
+from utils.player_identity import names_match, resolve_name
 
 _MISSING_RATING_TOKENS = {"-", "—", "n/a", "na"}
 
@@ -34,37 +33,32 @@ class EloMatcher:
         if not player_vs:
             return ""
 
-        # Vérification stricte sur le nom de famille pour éviter les homonymes
-        if player_vs.split()[-1].lower() != match_player_name.strip().split()[-1].lower():
-            return ""
-
-        alias_name = PlayerExtractor.PLAYER_ALIASES.get(
-            match_player_name.strip(), match_player_name.strip()
-        )
-        sim_orig = jaro.jaro_winkler_metric(match_player_name.strip().lower(), player_vs.lower())
-        sim_alias = jaro.jaro_winkler_metric(alias_name.lower(), player_vs.lower())
-        if sim_orig >= 0.95 or sim_alias >= 0.95:
+        if names_match(match_player_name, player_vs):
             return cls.extract_elo_rating(player_line, player_vs, surface)
         return ""
 
     @classmethod
-    def _find_rating_for_player(
-        cls, lines: List[str], player_name: str, surface: str
-    ) -> str:
-        for line in lines:
-            rating = cls.get_player_elo(line, player_name, surface)
-            if rating:
-                return rating
-        return ""
+    def parse_table(cls, table_text: str) -> dict[str, str]:
+        records = {}
+        for line in table_text.splitlines():
+            words = list(takewhile(lambda w: not cls._is_rating_slot(w), line.split()))
+            if words:
+                records[" ".join(words)] = line
+        return records
+
+    @classmethod
+    def rating_for_player(cls, records: dict[str, str], player_name: str, surface: str) -> str:
+        key = resolve_name(player_name, records)
+        return cls.extract_elo_rating(records[key], key, surface) if key else ""
 
     @classmethod
     def find_elo_ratings(
         cls, elo_data: str, player_a_name: str, player_b_name: str, surface: str
     ) -> Tuple[str, str]:
         """Retourne le couple (elo_a, elo_b) pour la surface demandée."""
-        lines = elo_data.splitlines()
-        elo_a = cls._find_rating_for_player(lines, player_a_name, surface)
-        elo_b = cls._find_rating_for_player(lines, player_b_name, surface)
+        records = cls.parse_table(elo_data)
+        elo_a = cls.rating_for_player(records, player_a_name, surface)
+        elo_b = cls.rating_for_player(records, player_b_name, surface)
         return elo_a, elo_b
 
     @classmethod

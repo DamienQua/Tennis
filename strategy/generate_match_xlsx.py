@@ -8,7 +8,7 @@ import openpyxl
 from openpyxl.styles import Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from core.models import MatchAnalysisData
-from strategy.alpha_strategy import evaluate_alpha_strategy
+from strategy.alpha_strategy import evaluate_alpha_strategy, model_probabilities
 
 logger = logging.getLogger(__name__)
 _INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -43,13 +43,10 @@ def generate_match_xlsx(match: MatchAnalysisData) -> str:
     return file_path
 
 
-def _calculate_win_percentage(odds_value: float) -> float:
-    return round(90.0 / odds_value, 2) if odds_value > 0 else 0.0
-
-
 def _prepare_match_data(match: MatchAnalysisData) -> list:
     pa, pb, h2h = match.player_a, match.player_b, match.h2h
     alpha = evaluate_alpha_strategy(match)
+    prob_a, prob_b = model_probabilities(pa.model_odds, pb.model_odds)
 
     return [
         ["", pa.name, pb.name],
@@ -60,7 +57,7 @@ def _prepare_match_data(match: MatchAnalysisData) -> list:
         ["Ratio V/D carrière", h2h.all_time[0], h2h.all_time[1]],
         ["Ratio V/D 1 an", h2h.last_year[0], h2h.last_year[1]],
         ["Ratio V/D surface", h2h.surface[0], h2h.surface[1]],
-        ["% Sets gagnés", h2h.games[0], h2h.games[1]],
+        ["% Jeux gagnés", h2h.games[0], h2h.games[1]],
         ["", "", ""],
         ["% Victoires 1 an", pa.win_pct_1y, pb.win_pct_1y],
         ["% Victoires 1 an surface", pa.win_pct_1y_surface, pb.win_pct_1y_surface],
@@ -78,12 +75,12 @@ def _prepare_match_data(match: MatchAnalysisData) -> list:
         ["% balles de break sauvées", pa.break_points_saved_pct, pb.break_points_saved_pct],
         ["", "", ""],
         [
-            "Pourcentage victoire",
-            _calculate_win_percentage(pa.model_odds),
-            _calculate_win_percentage(pb.model_odds),
+            "Probabilité de victoire du modèle (%)",
+            round(100 * prob_a, 2),
+            round(100 * prob_b, 2),
         ],
         ["", "", ""],
-        ["Côte estimée", pa.model_odds or "", pb.model_odds or ""],
+        ["Cote modèle (avec marge)", pa.model_odds or "", pb.model_odds or ""],
         ["Cote Bookmaker", pa.book_odds or "", pb.book_odds or ""],
         ["Classement ELO", pa.elo or "", pb.elo or ""],
         ["", "", ""],

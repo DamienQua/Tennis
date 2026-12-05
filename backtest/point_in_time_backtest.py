@@ -4,11 +4,11 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
-from analysis.compare_players import compare_players
+from backtest.archive_match import build_archive_match
+from backtest.archive_snapshot import ArchiveSnapshot
 from backtest.point_in_time_stats import PointInTimeStats
 from backtest.strategy_evaluator import StrategyEvaluator
-from core.models import MatchAnalysisData, PlayerStats
-from utils.helpers import safe_float, safe_int
+from core.models import MatchAnalysisData
 
 logger = logging.getLogger(__name__)
 
@@ -32,18 +32,6 @@ class PointInTimeBacktester:
         os.makedirs(self.output_dir, exist_ok=True)
         self.records: List[Dict[str, Any]] = []
 
-    def _load_historical_dataset(self, gender: str) -> pd.DataFrame:
-        dfs = []
-        for year in (2022, 2023, 2024, 2025, 2026):
-            filepath = os.path.join(self.data_dir, f"{gender}_{year}.xlsx")
-            if os.path.exists(filepath):
-                dfs.append(pd.read_excel(filepath))
-        if not dfs:
-            return pd.DataFrame()
-        combined = pd.concat(dfs, ignore_index=True)
-        combined["Date"] = pd.to_datetime(combined["Date"])
-        return combined.sort_values("Date").reset_index(drop=True)
-
     def run_backtest_for_year(
         self, year: int, gender: str, elo_data: str = ""
     ) -> Dict[str, Any]:
@@ -52,15 +40,15 @@ class PointInTimeBacktester:
             logger.info(
                 "Paramètre elo_data ignoré en mode point-in-time pour éviter tout look-ahead bias."
             )
-        combined_df = self._load_historical_dataset(gender)
-        filepath = os.path.join(self.data_dir, f"{gender}_{year}.xlsx")
-        if combined_df.empty or not os.path.exists(filepath):
+        snapshot = ArchiveSnapshot.capture(self.data_dir, self.output_dir, (gender,), year)
+        combined_df = snapshot.load(gender)
+        if combined_df.empty or not (snapshot.directory / f"{gender}_{year}.xlsx").exists():
             return {"error": "Dataset empty or missing"}
 
         stats_engine = PointInTimeStats(combined_df)
-        target_raw = pd.read_excel(filepath)
-        target_raw["Date"] = pd.to_datetime(target_raw["Date"])
-        target_df = target_raw[target_raw["Comment"] == "Completed"].sort_values("Date")
+        target_df = combined_df[
+            (combined_df["Date"].dt.year == year) & (combined_df["Comment"] == "Completed")
+        ]
 
         logger.info(
             "Running Point-in-Time backtest (%s) for %s %d (%d matches)...",
@@ -75,84 +63,19 @@ class PointInTimeBacktester:
 
         summary = self.evaluator.get_summary()
         filename = f"point_in_time_{gender}_{year}_{self.strategy_mode}_backtest.xlsx"
-        self._export_results(filename, summary)
+        self._export_results(filename, summary, snapshot)
         return summary
-
-    @staticmethod
-    def _get_val(row: pd.Series, primary: str, fallback: Optional[str] = None) -> float:
-        for col in (primary, fallback):
-            if not col:
-                continue
-            val = row.get(col)
-            if pd.notna(val) and val:
-                parsed = safe_float(val, default=0.0)
-                if parsed > 0:
-                    return parsed
-        return 0.0
 
     def _build_point_in_time_match(
         self, row: pd.Series, stats_engine: PointInTimeStats
     ) -> Tuple[MatchAnalysisData, pd.Timestamp]:
-        p_w, p_l = str(row["Winner"]), str(row["Loser"])
-        match_date = pd.to_datetime(row["Date"])
-        surface = str(row.get("Surface", "Hard"))
-        tour = str(row.get("Tournament", ""))
-
-        prof_w = stats_engine.get_player_profile_before(p_w, match_date, surface)
-        prof_l = stats_engine.get_player_profile_before(p_l, match_date, surface)
-        elo_w = stats_engine.get_player_elo_before(p_w, match_date, surface)
-        elo_l = stats_engine.get_player_elo_before(p_l, match_date, surface)
-        h2h = stats_engine.get_h2h_before(p_w, p_l, match_date, surface)
-
-        rank_w = safe_int(row.get("WRank"), default=200) or 200
-        rank_l = safe_int(row.get("LRank"), default=200) or 200
-        book_w = self._get_val(row, "PSW", "B365W")
-        book_l = self._get_val(row, "PSL", "B365L")
-
-        match_obj = MatchAnalysisData(
-            match_url="",
-            tournament=tour,
-            surface=surface,
-            player_a=PlayerStats(
-                name=p_w,
-                ranking=rank_w,
-                elo=elo_w,
-                book_odds=book_w,
-                win_pct_last_10=prof_w["win_pct_last_10"],
-                win_pct_last_50=prof_w["win_pct_last_50"],
-                win_pct_1y=prof_w["win_pct_1y"],
-                win_pct_career=prof_w["win_pct_career"],
-                win_pct_1y_surface=prof_w["win_pct_1y_surface"],
-                win_pct_career_surface=prof_w["win_pct_career_surface"],
-                matches_last_month=int(prof_w["matches_last_month"]),
-                data_sources={"point_in_time"},
-            ),
-            player_b=PlayerStats(
-                name=p_l,
-                ranking=rank_l,
-                elo=elo_l,
-                book_odds=book_l,
-                win_pct_last_10=prof_l["win_pct_last_10"],
-                win_pct_last_50=prof_l["win_pct_last_50"],
-                win_pct_1y=prof_l["win_pct_1y"],
-                win_pct_career=prof_l["win_pct_career"],
-                win_pct_1y_surface=prof_l["win_pct_1y_surface"],
-                win_pct_career_surface=prof_l["win_pct_career_surface"],
-                matches_last_month=int(prof_l["matches_last_month"]),
-                data_sources={"point_in_time"},
-            ),
-            h2h=h2h,
-        )
-        # Passe as_of_date pour interdire toute fuite depuis calibrated_weights.json futur
-        compare_players(
-            match_obj,
-            weights_override=self.weights_override,
-            as_of_date=match_date.strftime("%Y-%m-%d"),
-        )
-        return match_obj, match_date
+        match = build_archive_match(row, stats_engine, weights_override=self.weights_override)
+        return match, pd.Timestamp(row["Date"])
 
     def _evaluate_match(self, match_obj: MatchAnalysisData) -> Tuple[str, Any]:
         pa, pb = match_obj.player_a, match_obj.player_b
+        if not (pa.data_sources and pb.data_sources):
+            return "Données historiques insuffisantes", None
         if self.strategy_mode == "alpha_5_plus":
             bet = self.evaluator.evaluate_match_alpha_5_plus(
                 pa.name,
@@ -220,10 +143,11 @@ class PointInTimeBacktester:
             "pnl": getattr(bet, "pnl", 0.0),
         })
 
-    def _export_results(self, filename: str, summary: Dict[str, Any]) -> str:
+    def _export_results(self, filename: str, summary: Dict[str, Any], snapshot: ArchiveSnapshot) -> str:
         filepath = os.path.join(self.output_dir, filename)
         with pd.ExcelWriter(filepath, engine="openpyxl") as writer:
             pd.DataFrame([summary]).to_excel(writer, sheet_name="Summary", index=False)
+            pd.DataFrame(snapshot.files).to_excel(writer, sheet_name="Archives", index=False)
             if self.evaluator.bets:
                 bets_data = [bet_item.to_dict() for bet_item in self.evaluator.bets]
                 pd.DataFrame(bets_data).to_excel(writer, sheet_name="Bets", index=False)

@@ -3,7 +3,10 @@
 import os
 from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
+from backtest.archive_match import build_archive_match
+from backtest.archive_snapshot import ArchiveSnapshot
 from backtest.historical_odds import HistoricalOddsProvider
+from backtest.point_in_time_stats import PointInTimeStats
 from backtest.strategy_evaluator import BetRecord, StrategyEvaluator
 from utils.helpers import get_arg
 
@@ -54,6 +57,7 @@ class BacktestEngine:
         self.strategy_mode = strategy_mode
         os.makedirs(self.output_dir, exist_ok=True)
         self.results: List[BacktestResult] = []
+        self._archive_keys: set[tuple] = set()
 
     @staticmethod
     def _parse_match_params(args: tuple, kwargs: dict) -> dict:
@@ -125,15 +129,15 @@ class BacktestEngine:
         )
         return status, ([bet] if bet else [])
 
-    @classmethod
+    @staticmethod
     def _build_match_record(
-        cls, params: dict, hist: dict, status: str, bets: list
+        params: dict, date: str, winner: str, market_a: float, market_b: float,
+        status: str, bets: list,
     ) -> BacktestResult:
-        market_a, market_b = cls._extract_closing_odds(hist)
         match_info = {
             "match_url": params["match_url"],
             "tournament": params["tournament"],
-            "date": hist.get("date", ""),
+            "date": date,
             "player_a": params["player_a"],
             "player_b": params["player_b"],
             "excel_j1": params["model_odds_a"],
@@ -145,7 +149,7 @@ class BacktestEngine:
             "surface_j1": params["surface_a"],
             "surface_j2": params["surface_b"],
             "confluence": status,
-            "winner": hist["winner"],
+            "winner": winner,
         }
         return BacktestResult(params["match_url"], match_info, bets)
 
@@ -166,11 +170,51 @@ class BacktestEngine:
 
         m_a, m_b = self._extract_closing_odds(hist)
         status, bets = self._evaluate_strategy(params, m_a, m_b, hist["winner"])
-        res = self._build_match_record(params, hist, status, bets)
+        res = self._build_match_record(params, hist.get("date", ""), hist["winner"], m_a, m_b, status, bets)
         self.results.append(res)
         return res
 
-    def export_summary(self, filename: str = "backtest_summary.xlsx") -> str:
+    def process_archive_fixture(
+        self, source: str, player_a: str, player_b: str, tournament: str,
+        year: int, gender: str, stats: PointInTimeStats, *,
+        match_date: Optional[str] = None, round_name: Optional[str] = None,
+    ) -> Optional[BacktestResult]:
+        """Calcule à partir d'une seule ligne vérifiée ; aucun résultat du match dans les entrées."""
+        found = self.odds_provider.find_match_row(
+            player_a, player_b, year, gender, tournament=tournament,
+            match_date=match_date, round_name=round_name,
+        )
+        if found is None:
+            return None
+        row, a_is_winner = found
+        if row.get("Comment") != "Completed" or not pd.notna(row.get("Date")):
+            return None
+        key = (gender, row["Date"], row["Tournament"], row["Winner"], row["Loser"], row.get("Round"))
+        if key in self._archive_keys:
+            return None
+        match = build_archive_match(
+            row, stats, a_is_winner=a_is_winner, match_url=source, markets=("B365", "PS"),
+        )
+        pa, pb = match.player_a, match.player_b
+        params = dict(
+            match_url=source, player_a=player_a, player_b=player_b, tournament=match.tournament,
+            model_odds_a=pa.model_odds, model_odds_b=pb.model_odds, elo_a=pa.elo, elo_b=pb.elo,
+            surface_a=pa.win_pct_career_surface, surface_b=pb.win_pct_career_surface,
+        )
+        winner = player_a if a_is_winner else player_b
+        status, bets = "Données historiques insuffisantes", []
+        if pa.data_sources and pb.data_sources and pa.book_odds and pb.book_odds:
+            status, bets = self._evaluate_strategy(params, pa.book_odds, pb.book_odds, winner)
+        date = pd.Timestamp(row["Date"]).date().isoformat()
+        res = self._build_match_record(params, date, winner, pa.book_odds, pb.book_odds, status, bets)
+        res.match_data["surface"] = match.surface
+        self._archive_keys.add(key)
+        self.results.append(res)
+        return res
+
+    def export_summary(
+        self, filename: str = "backtest_summary.xlsx", snapshot: Optional[ArchiveSnapshot] = None
+    ) -> str:
         """Exporte le bilan, les paris et les matchs vers un classeur Excel."""
         summary = self.evaluator.get_summary()
         bets_data = [bet_item.to_dict() for bet_item in self.evaluator.bets]
@@ -179,6 +223,8 @@ class BacktestEngine:
         filepath = os.path.join(self.output_dir, filename)
         with pd.ExcelWriter(filepath, engine="openpyxl") as writer:
             pd.DataFrame([summary]).to_excel(writer, sheet_name="Summary", index=False)
+            if snapshot:
+                pd.DataFrame(snapshot.files).to_excel(writer, sheet_name="Archives", index=False)
             if bets_data:
                 pd.DataFrame(bets_data).to_excel(writer, sheet_name="Bets", index=False)
             if matches_data:

@@ -43,8 +43,9 @@ class MatchStatisticsProcessor:
 
         min_tour, per_first, pts_first, per_bp = 0, 0.0, 0.0, 0.0
         for m_i, new_stats in zip(valid_indices, results):
+            match_row = matches_list[m_i].find_parent("tr") or matches_list[m_i]
             min_tour, per_first, pts_first, per_bp = self.update_statistics(
-                new_stats, (min_tour, per_first, pts_first, per_bp), m_i, data
+                new_stats, (min_tour, per_first, pts_first, per_bp), m_i, match_row
             )
         return min_tour, per_first, pts_first, per_bp
 

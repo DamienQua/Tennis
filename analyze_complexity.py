@@ -86,19 +86,15 @@ def analyze_file(filepath: str) -> Dict[str, int]:
 
 
 def find_python_files(directory: str = ".") -> List[str]:
-    """Trouve tous les fichiers Python du répertoire."""
+    """Code applicatif (pipeline et backtest), sans tests, outils locaux ni reproductions."""
     python_files: List[str] = []
-    ignored = {".git", ".vscode", "__pycache__", "venv", "env", "node_modules"}
-    for root, dirs, files in os.walk(directory):
-        dirs[:] = [
-            dir_name
-            for dir_name in dirs
-            if not dir_name.startswith(".") and dir_name not in ignored
-        ]
-        for file in files:
-            if file.endswith(".py"):
-                python_files.append(os.path.join(root, file))
-    return python_files
+    entrypoint = os.path.join(directory, "main.py")
+    if os.path.isfile(entrypoint):
+        python_files.append(entrypoint)
+    for package in ("analysis", "backtest", "core", "data_providers", "strategy", "utils"):
+        for root, _, files in os.walk(os.path.join(directory, package)):
+            python_files.extend(os.path.join(root, name) for name in files if name.endswith(".py"))
+    return sorted(python_files)
 
 
 def get_scrutinizer_grade(complexity: int) -> Tuple[str, str]:

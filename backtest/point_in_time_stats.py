@@ -5,8 +5,8 @@ from datetime import timedelta
 from typing import Dict, List, Set, Tuple
 import pandas as pd
 from core.models import H2HMetrics
-from core.player_extractor import PlayerExtractor
-from utils.helpers import normalize_surface, normalize_text
+from utils.helpers import normalize_surface
+from utils.player_identity import resolve_name, surname_key
 
 INITIAL_ELO = 1500.0
 ELO_K_FACTOR = 32.0
@@ -20,30 +20,6 @@ def _pct(wins: int, total: int, default: float = 50.0) -> float:
     return round((wins / total) * 100.0, 2) if total > 0 else default
 
 
-def _parse_archive_identity(raw_key: str) -> Tuple[str, str]:
-    """Extrait (surname_norm, given_abbrev) depuis un nom d'archive Tennis-Data ou complet."""
-    norm = normalize_text(raw_key).replace("-", " ")
-    tokens = norm.split()
-    if not tokens:
-        return "", ""
-    if len(tokens) == 1:
-        return tokens[0].strip("."), ""
-
-    # Format Tennis-Data : "zverev a.", "pliskova ka.", "cerundolo j.m.", "de minaur a."
-    if "." in tokens[-1] or len(tokens[-1]) == 1:
-        idx = len(tokens) - 1
-        while idx > 0 and ("." in tokens[idx - 1] or len(tokens[idx - 1]) == 1):
-            idx -= 1
-        surname = " ".join(tok.strip(".") for tok in tokens[:idx])
-        given_abbrev = "".join(tok.replace(".", "") for tok in tokens[idx:])
-        return surname.strip(), given_abbrev.strip()
-
-    # Format nom complet : "alexander zverev", "juan manuel cerundolo"
-    surname = tokens[-1].strip(".")
-    given = tokens[0].strip(".")
-    return surname, given[:1]
-
-
 class PointInTimeStats:
     """Maintient l'historique, le H2H et l'ELO glissant par surface avant chaque match."""
 
@@ -52,8 +28,7 @@ class PointInTimeStats:
         self.player_dates: Dict[str, List[pd.Timestamp]] = {}
         self.elo_history: Dict[str, Dict[str, List[Tuple[pd.Timestamp, float, float]]]] = {}
         self.elo_dates: Dict[str, Dict[str, List[pd.Timestamp]]] = {}
-        self._id_by_sur_abbrev: Dict[Tuple[str, str], Set[str]] = {}
-        self._id_by_sur_init: Dict[Tuple[str, str], Set[str]] = {}
+        self._keys_by_surname: Dict[str, Set[str]] = {}
         self._build_index(matches_df)
 
     def _record_elo_snapshot(
@@ -68,17 +43,6 @@ class PointInTimeStats:
             (match_date, elo_before, elo_after)
         )
         self.elo_dates.setdefault(player, {}).setdefault(surf, []).append(match_date)
-
-    def _index_player_identity(self, player_key: str) -> None:
-        surname, given_abbrev = _parse_archive_identity(player_key)
-        if not surname or not given_abbrev:
-            return
-        self._id_by_sur_abbrev.setdefault((surname, given_abbrev), set()).add(player_key)
-        self._id_by_sur_init.setdefault((surname, given_abbrev[0]), set()).add(player_key)
-        sur_parts = surname.split()
-        if len(sur_parts) > 1:
-            self._id_by_sur_abbrev.setdefault((sur_parts[-1], given_abbrev), set()).add(player_key)
-            self._id_by_sur_init.setdefault((sur_parts[-1], given_abbrev[0]), set()).add(player_key)
 
     def _build_index(self, matches_df: pd.DataFrame) -> None:
         if matches_df.empty:
@@ -118,7 +82,7 @@ class PointInTimeStats:
 
         for player, entries in self.player_history.items():
             self.player_dates[player] = [item[0] for item in entries]
-            self._index_player_identity(player)
+            self._keys_by_surname.setdefault(surname_key(player), set()).add(player)
 
     def resolve_player_key(self, player_name: str) -> str:
         """Résout un nom complet TennisInsight ou abrégé vers la clé canonique de l'archive."""
@@ -129,39 +93,8 @@ class PointInTimeStats:
         if direct in self.player_history:
             return direct
 
-        alias = PlayerExtractor.PLAYER_ALIASES.get(raw, raw)
-        alias_low = alias.strip().lower()
-        if alias_low in self.player_history:
-            return alias_low
-
-        norm = normalize_text(alias).replace("-", " ")
-        tokens = [tok.strip(".") for tok in norm.split() if tok.strip(".")]
-        if len(tokens) < 2:
-            return ""
-
-        # Construit les variantes (patronyme, codes prénom) pour désambiguïser (ex: Pliskova Ka/Kr, Cerundolo J.M.)
-        surname_candidates = [tokens[-1]]
-        if len(tokens) >= 3:
-            surname_candidates.insert(0, " ".join(tokens[1:]))
-        first_name = tokens[0]
-        all_initials = "".join(tok[0] for tok in tokens[:-1])
-        abbrev_candidates = []
-        for code in (all_initials, first_name[:2], first_name[:1]):
-            if code and code not in abbrev_candidates:
-                abbrev_candidates.append(code)
-
-        for sur in surname_candidates:
-            for abbr in abbrev_candidates:
-                hits = self._id_by_sur_abbrev.get((sur, abbr), set())
-                if len(hits) == 1:
-                    return next(iter(hits))
-
-        for sur in surname_candidates:
-            hits = self._id_by_sur_init.get((sur, first_name[0]), set())
-            if len(hits) == 1:
-                return next(iter(hits))
-
-        return ""
+        candidates = self._keys_by_surname.get(surname_key(raw), ())
+        return resolve_name(raw, candidates) or ""
 
     def get_player_elo_before(
         self, player_name: str, match_date: pd.Timestamp, surface: str

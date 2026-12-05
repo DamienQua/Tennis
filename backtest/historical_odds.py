@@ -2,10 +2,11 @@
 
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
-import jaro
 import pandas as pd
 from utils.helpers import normalize_text
+from utils.player_identity import resolve_name, surname_key
 
 logger = logging.getLogger(__name__)
 
@@ -50,14 +51,6 @@ _ROUND_CANONICAL_MAP: Dict[str, str] = {
     "quarterfinals": "quarterfinals",
     "rr": "round robin",
     "round robin": "round robin",
-    "r16": "4th round",
-    "4th round": "4th round",
-    "r32": "3rd round",
-    "3rd round": "3rd round",
-    "r64": "2nd round",
-    "2nd round": "2nd round",
-    "r128": "1st round",
-    "1st round": "1st round",
 }
 
 
@@ -68,6 +61,7 @@ class HistoricalOddsProvider:
         self.data_dir = data_dir
         self._cache: Dict[str, pd.DataFrame] = {}
         self._surname_index: Dict[str, Dict[str, List[int]]] = {}
+        self._players_by_surname: Dict[str, Dict[str, Set[str]]] = {}
 
     def _load_dataset(self, year: int, gender: str) -> pd.DataFrame:
         key = f"{gender.lower()}_{year}"
@@ -81,72 +75,58 @@ class HistoricalOddsProvider:
         data_frame = pd.read_excel(filepath)
         data_frame["Winner_Clean"] = data_frame["Winner"].astype(str).str.strip().str.lower()
         data_frame["Loser_Clean"] = data_frame["Loser"].astype(str).str.strip().str.lower()
+        self._add_round_stages(data_frame)
         self._cache[key] = data_frame
         self._build_surname_index(key, data_frame)
         return data_frame
 
+    @staticmethod
+    def _add_round_stages(frame: pd.DataFrame) -> None:
+        """Map numbered rounds only when eight advancing winners lead to the actual QFs."""
+        if "Round" not in frame or "Tournament" not in frame:
+            return
+        frame["Round_stage"] = frame["Round"].astype(str).map(HistoricalOddsProvider._canonical_round)
+        group_cols = [col for col in ("Tournament", "ATP", "WTA") if col in frame]
+        for _, group in frame.groupby(group_cols):
+            quarterfinals = group.loc[group.Round_stage == "quarterfinals"]
+            quarterfinalists = set(quarterfinals.Winner) | set(quarterfinals.Loser)
+            if len(quarterfinalists) != 8:
+                continue
+            numbered = group[group.Round_stage.str.fullmatch(r"[1-9](?:st|nd|rd|th) round")]
+            rounds = list(numbered.groupby("Round_stage"))
+            r16 = next((int(name[0]) for name, rows in rounds
+                        if set(rows.Winner) == quarterfinalists), None)
+            if r16 is not None:
+                for name, rows in rounds:
+                    distance = r16 - int(name[0])
+                    if distance >= 0:
+                        frame.loc[rows.index, "Round_stage"] = f"r{16 << distance}"
+
     def _build_surname_index(self, key: str, data_frame: pd.DataFrame) -> None:
         index: Dict[str, List[int]] = {}
+        players: Dict[str, Set[str]] = {}
         for idx, row in data_frame.iterrows():
             for col in ("Winner_Clean", "Loser_Clean"):
-                tokens = str(row[col]).replace(".", "").split()
-                if tokens:
-                    surname = tokens[0]
-                    index.setdefault(surname, []).append(int(idx))
+                name = str(row[col])
+                family = surname_key(name)
+                index.setdefault(family, []).append(int(idx))
+                players.setdefault(family, set()).add(name)
         self._surname_index[key] = index
-
-    @staticmethod
-    def _extract_surname_and_initial(raw_name: str) -> Tuple[str, str]:
-        """Normalise 'Novak Djokovic' ou 'Djokovic N.' en (nom_famille, initiale)."""
-        clean = normalize_text(raw_name).replace(".", "").replace("-", " ").strip()
-        parts = clean.split()
-        if not parts:
-            return "", ""
-        if len(parts) == 1:
-            return parts[0], ""
-        if len(parts[-1]) == 1:
-            return " ".join(parts[:-1]), parts[-1]
-        return parts[-1], parts[0][0]
-
-    @classmethod
-    def _name_matches(cls, player_full_name: str, candidate_name: str) -> bool:
-        """Vérifie la correspondance exacte du nom de famille et de l'initiale."""
-        p_surname, p_init = cls._extract_surname_and_initial(player_full_name)
-        c_surname, c_init = cls._extract_surname_and_initial(candidate_name)
-        if not p_surname or not c_surname:
-            return False
-
-        if p_surname == c_surname and (not p_init or not c_init or p_init == c_init):
-            return True
-
-        p_clean = normalize_text(player_full_name).replace("-", " ")
-        c_clean = normalize_text(candidate_name).replace(".", "")
-        return jaro.jaro_winkler_metric(p_clean, c_clean) >= 0.88
-
-    def _candidate_row_indices(
-        self, key: str, data_frame: pd.DataFrame, player_a: str, player_b: str
-    ) -> List[int]:
-        index = self._surname_index.get(key, {})
-        sur_a, _ = self._extract_surname_and_initial(player_a)
-        sur_b, _ = self._extract_surname_and_initial(player_b)
-        candidates = set(index.get(sur_a, [])) | set(index.get(sur_b, []))
-        if candidates:
-            return sorted(candidates)
-        return list(range(len(data_frame)))
+        self._players_by_surname[key] = players
 
     def _find_all_match_rows(
         self, key: str, data_frame: pd.DataFrame, player_a: str, player_b: str
     ) -> List[Tuple[pd.Series, bool]]:
-        matches: List[Tuple[pd.Series, bool]] = []
-        for idx in self._candidate_row_indices(key, data_frame, player_a, player_b):
-            row = data_frame.iloc[idx]
-            winner_name = str(row["Winner"])
-            loser_name = str(row["Loser"])
-            if self._name_matches(player_a, winner_name) and self._name_matches(player_b, loser_name):
-                matches.append((row, True))
-            elif self._name_matches(player_b, winner_name) and self._name_matches(player_a, loser_name):
-                matches.append((row, False))
-        return matches
+        directory = self._players_by_surname[key]
+        a = resolve_name(player_a, directory.get(surname_key(player_a), ()))
+        b = resolve_name(player_b, directory.get(surname_key(player_b), ()))
+        if not a or not b or a == b:
+            return []
+        rows = data_frame.iloc[self._surname_index[key][surname_key(a)]]
+        direct = (rows.Winner_Clean == a) & (rows.Loser_Clean == b)
+        reverse = (rows.Winner_Clean == b) & (rows.Loser_Clean == a)
+        return [(row, row.Winner_Clean == a)
+                for _, row in rows.loc[direct | reverse].drop_duplicates().iterrows()]
 
     @staticmethod
     def _meaningful_tokens(text: str) -> Set[str]:
@@ -163,6 +143,11 @@ class HistoricalOddsProvider:
         r_norm = normalize_text(row_tour)
         if not q_norm or not r_norm:
             return 0.0
+        # Event edition numbers distinguish Adelaide 1/2. Season and ATP/WTA
+        # categories (250/500/1000) are not edition numbers.
+        editions = r"\b\d{1,2}\b"
+        if re.findall(editions, q_norm) != re.findall(editions, r_norm):
+            return 0.0
         if q_norm == r_norm:
             return 1.0
 
@@ -174,14 +159,9 @@ class HistoricalOddsProvider:
 
         q_tokens = cls._meaningful_tokens(q_norm)
         r_tokens = cls._meaningful_tokens(r_norm)
-        if q_tokens and r_tokens and (q_tokens & r_tokens):
+        if q_tokens and r_tokens and (q_tokens <= r_tokens or r_tokens <= q_tokens):
             return 0.90
-
-        if q_tokens and r_tokens:
-            q_clean = " ".join(sorted(q_tokens))
-            r_clean = " ".join(sorted(r_tokens))
-            return float(jaro.jaro_winkler_metric(q_clean, r_clean))
-        return float(jaro.jaro_winkler_metric(q_norm, r_norm))
+        return 0.0
 
     @staticmethod
     def _canonical_round(round_text: str) -> str:
@@ -206,7 +186,7 @@ class HistoricalOddsProvider:
                     item
                     for item in filtered
                     if pd.notna(item[0].get("Date"))
-                    and abs((pd.to_datetime(item[0].get("Date")) - target_dt).days) <= 3
+                    and pd.to_datetime(item[0].get("Date")).date() == target_dt.date()
                 ]
             except (ValueError, TypeError):
                 return None
@@ -229,7 +209,10 @@ class HistoricalOddsProvider:
             filtered = [
                 item
                 for item in filtered
-                if cls._canonical_round(str(item[0].get("Round", ""))) == target_round
+                if target_round in (
+                    cls._canonical_round(str(item[0].get("Round", ""))),
+                    item[0].get("Round_stage"),
+                )
             ]
             if not filtered:
                 return None
@@ -245,7 +228,7 @@ class HistoricalOddsProvider:
         )
         return None
 
-    def get_match_odds(
+    def find_match_row(
         self,
         player_a: str,
         player_b: str,
@@ -254,7 +237,7 @@ class HistoricalOddsProvider:
         tournament: Optional[str] = None,
         match_date: Optional[str] = None,
         round_name: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[Tuple[pd.Series, bool]]:
         """Retourne les cotes de clôture et le vainqueur réel, ou None si contexte incompatible."""
         key = f"{gender.lower()}_{year}"
         data_frame = self._load_dataset(year, gender)
@@ -265,7 +248,20 @@ class HistoricalOddsProvider:
         if not matches:
             return None
 
-        found = self._disambiguate_matches(matches, tournament, match_date, round_name)
+        return self._disambiguate_matches(matches, tournament, match_date, round_name)
+
+    def get_match_odds(
+        self,
+        player_a: str,
+        player_b: str,
+        year: int,
+        gender: str = "atp",
+        tournament: Optional[str] = None,
+        match_date: Optional[str] = None,
+        round_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Retourne les cotes de clôture et le vainqueur réel du match."""
+        found = self.find_match_row(player_a, player_b, year, gender, tournament, match_date, round_name)
         if not found:
             return None
 

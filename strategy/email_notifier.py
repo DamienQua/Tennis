@@ -93,7 +93,7 @@ def _build_html_content(bets: List[Dict[str, Any]], total_matches: int, date_str
                     <th style="padding: 10px;">Affiche</th>
                     <th style="padding: 10px;">Pari Conseillé</th>
                     <th style="padding: 10px;">Cote Book</th>
-                    <th style="padding: 10px;">Cote Modèle</th>
+                    <th style="padding: 10px;">Cote modèle (avec marge) et probabilité</th>
                     <th style="padding: 10px;">EV (%)</th>
                     <th style="padding: 10px;">ΔELO</th>
                     <th style="padding: 10px;">Mise Kelly</th>

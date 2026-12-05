@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import logging
 import re
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 import aiohttp
 from bs4 import BeautifulSoup
 from analysis.h2h_stats import H2HStats, DateUtils, _matches_player
@@ -57,6 +57,34 @@ def _extract_match_href(row_elem) -> str:
     return links[-1].get("href", "") if links else ""
 
 
+def _date_cell(cells: dict[int, str]) -> tuple[int, float]:
+    for column, value in cells.items():
+        timestamp = DateUtils.parse_date(value)
+        if timestamp > 0.0:
+            return column, timestamp
+    return -1, 0.0
+
+
+def _surface_cell(cells: dict[int, str]) -> tuple[int, str]:
+    for column, value in cells.items():
+        match = _SURFACE_RE.search(value)
+        if match:
+            return column, match[0].strip()
+    return -1, ""
+
+
+def _row_winner(cells: dict[int, str], player_a: str, player_b: str) -> str:
+    result = next((txt for txt in cells.values() if _DEFEAT_SPLIT_RE.search(txt)), "")
+    winner = _clean_winner_text(result)
+    if winner:
+        return winner
+    for txt in cells.values():
+        name = _clean_winner_text(txt)
+        if _matches_player(name, player_a) or _matches_player(name, player_b):
+            return name
+    return _clean_winner_text(cells.get(2, ""))
+
+
 class H2HDataProcessor:
     """Parse les lignes HTML H2H sur MatchAnalysisData."""
 
@@ -106,58 +134,15 @@ class H2HDataProcessor:
     def _extract_from_cells(
         cls, cells: List[str], player_a: str = "", player_b: str = ""
     ) -> Tuple[float, str, str, str]:
-        date_ms = 0.0
-        date_idx: Optional[int] = None
-        for idx, txt in enumerate(cells):
-            parsed = DateUtils.parse_date(txt)
-            if parsed > 0.0:
-                date_ms = parsed
-                date_idx = idx
-                break
-
-        surface_m = ""
-        surf_idx: Optional[int] = None
-        for idx, txt in enumerate(cells):
-            if idx == date_idx:
-                continue
-            surf_match = _SURFACE_RE.search(txt)
-            if surf_match:
-                surface_m = surf_match.group(0).strip()
-                surf_idx = idx
-                break
-
-        score = "0-0 0-0"
-        score_idx: Optional[int] = None
-        for idx in range(len(cells) - 1, -1, -1):
-            if idx in (date_idx, surf_idx):
-                continue
-            if _SCORE_RE.search(cells[idx]):
-                score = cls._parse_row_score(cells[idx])
-                score_idx = idx
-                break
-
-        winner = ""
-        used = {date_idx, surf_idx, score_idx}
-        for idx, txt in enumerate(cells):
-            if idx in used or not txt:
-                continue
-            if _DEFEAT_SPLIT_RE.search(txt):
-                winner = _clean_winner_text(txt)
-                break
-
-        if not winner and (player_a or player_b):
-            for idx, txt in enumerate(cells):
-                if idx in used or not txt:
-                    continue
-                cleaned = _clean_winner_text(txt)
-                if _matches_player(cleaned, player_a) or _matches_player(cleaned, player_b):
-                    winner = cleaned
-                    break
-
-        if not winner and len(cells) >= 3 and 2 not in used:
-            winner = _clean_winner_text(cells[2])
-
-        return date_ms, surface_m, winner, score
+        # L'ordre varie selon le tableau. Chaque colonne reconnue ne peut servir qu'une fois.
+        remaining = dict(enumerate(cells))
+        date_idx, date_ms = _date_cell(remaining)
+        remaining.pop(date_idx, None)
+        surface_idx, surface = _surface_cell(remaining)
+        remaining.pop(surface_idx, None)
+        score_idx = next((i for i in reversed(remaining) if _SCORE_RE.search(remaining[i])), -1)
+        score = cls._parse_row_score(remaining.pop(score_idx, ""))
+        return date_ms, surface, _row_winner(remaining, player_a, player_b), score
 
     @classmethod
     def _extract_match_details(

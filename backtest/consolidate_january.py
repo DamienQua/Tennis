@@ -1,109 +1,58 @@
-"""Consolidation des fiches Excel générées dans Matchs/2023/January/."""
+"""Rejoue les rencontres des fiches de janvier 2023 avec les archives pré-match."""
 
 import asyncio
-import glob
-import os
+from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from zipfile import BadZipFile
 
 import openpyxl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from backtest.archive_snapshot import ArchiveSnapshot
 from backtest.backtest_engine import BacktestEngine, print_backtest_summary
 from backtest.historical_odds import HistoricalOddsProvider
-from backtest.strategy_evaluator import StrategyEvaluator
-from data_providers.elo_matcher import EloMatcher
-from data_providers.elo_finder import elo_table
+from backtest.point_in_time_stats import PointInTimeStats
 
 
-def _extract_match_data(worksheet: Any) -> Optional[Dict[str, Any]]:
-    player1 = worksheet.cell(1, 2).value
-    player2 = worksheet.cell(1, 3).value
-    if not player1 or not player2:
-        return None
-    return {
-        "p1": str(player1),
-        "p2": str(player2),
-        "surf_1": float(worksheet.cell(4, 2).value or 0.0),
-        "surf_2": float(worksheet.cell(4, 3).value or 0.0),
-        "odds_1": float(worksheet.cell(24, 2).value or 0.0),
-        "odds_2": float(worksheet.cell(24, 3).value or 0.0),
-    }
-
-
-def _process_file(
-    filepath: str, tour_name: str, gender: str, elo_data: str, engine: BacktestEngine
-) -> None:
+def _read_pair(filepath: Path):
+    """Les anciennes fiches ne servent que de liste de rencontres, jamais de source de cotes."""
+    workbook = openpyxl.load_workbook(filepath, data_only=True, read_only=True)
     try:
-        workbook = openpyxl.load_workbook(filepath, data_only=True)
-        data = _extract_match_data(workbook.active)
-        if not data:
-            return
-
-        elo_1_str, elo_2_str = EloMatcher.find_elo_ratings(
-            elo_data, data["p1"], data["p2"], "Hard"
-        )
-        elo_1 = float(elo_1_str) if elo_1_str and elo_1_str.replace(".", "", 1).isdigit() else 0.0
-        elo_2 = float(elo_2_str) if elo_2_str and elo_2_str.replace(".", "", 1).isdigit() else 0.0
-
-        engine.process_match_result(
-            filepath,
-            data["p1"],
-            data["p2"],
-            tour_name,
-            data["odds_1"],
-            data["odds_2"],
-            elo_a=elo_1,
-            elo_b=elo_2,
-            surface_a=data["surf_1"],
-            surface_b=data["surf_2"],
-            year=2023,
-            gender=gender,
-        )
-    except (OSError, KeyError, ValueError, TypeError, IndexError):
-        pass
+        cells = next(workbook.active.iter_rows(min_row=1, max_row=1, min_col=2, max_col=3,
+                                               values_only=True), ())
+        if len(cells) == 2 and all(isinstance(name, str) and name.strip() for name in cells):
+            return tuple(name.strip() for name in cells)
+        return None
+    finally:
+        workbook.close()
 
 
-def _process_tournament(
-    tour_dir: str, atp_elo: str, wta_elo: str, engine: BacktestEngine
-) -> int:
-    tour_name = os.path.basename(tour_dir).replace("_", " ")
-    gender = "wta" if "wta" in tour_name.lower() else "atp"
-    elo_data = wta_elo if gender == "wta" else atp_elo
-    xlsx_files = glob.glob(os.path.join(tour_dir, "*.xlsx"))
-
-    print(f"\nProcessing {tour_name}: {len(xlsx_files)} match files")
-    for filepath in xlsx_files:
-        _process_file(filepath, tour_name, gender, elo_data, engine)
-    return len(xlsx_files)
-
-
-async def consolidate_january(strategy_mode: str = "alpha_5_plus") -> None:
-    """Consolide les résultats de janvier 2023 dans un rapport Excel unique."""
-    base_dir = "Matchs/2023/January"
-    tour_folders = [
-        folder for folder in glob.glob(os.path.join(base_dir, "*")) if os.path.isdir(folder)
-    ]
-
-    engine = BacktestEngine(
-        historical_odds=HistoricalOddsProvider(),
-        evaluator=StrategyEvaluator(),
-        output_dir="backtest/results",
-        strategy_mode=strategy_mode,
-    )
-
-    atp_elo, wta_elo = await asyncio.gather(elo_table("ATP"), elo_table("WTA"))
-    print(f"Consolidating backtest results from {len(tour_folders)} tournaments...")
-
-    for tour_dir in tour_folders:
-        _process_tournament(tour_dir, atp_elo, wta_elo, engine)
-
+async def consolidate_january(
+    strategy_mode: str = "alpha_5_plus", *, base_dir: str = "Matchs/2023/January",
+    data_dir: str = "backtest/data", output_dir: str = "backtest/results",
+):
+    """Reconstruit les entrées aux dates des archives, sans appel réseau."""
+    snapshot = ArchiveSnapshot.capture(data_dir, output_dir, ("atp", "wta"), 2023)
+    engine = BacktestEngine(HistoricalOddsProvider(str(snapshot.directory)),
+                            strategy_mode=strategy_mode, output_dir=output_dir)
+    stats = {c: PointInTimeStats(snapshot.load(c)) for c in ("atp", "wta")}
+    files = sorted(Path(base_dir).glob("*/*.xlsx"))
+    for filepath in files:
+        tournament = filepath.parent.name.replace("_", " ")
+        gender = "wta" if "wta" in tournament.lower() else "atp"
+        try:
+            pair = _read_pair(filepath)
+        except (OSError, BadZipFile, openpyxl.utils.exceptions.InvalidFileException) as exc:
+            print(f"Fiche illisible : {filepath} ({exc})")
+            continue
+        if pair:
+            # La date du nom de fichier est celle de création, pas celle du match.
+            engine.process_archive_fixture(str(filepath), *pair, tournament, 2023, gender, stats[gender])
     summary = engine.evaluator.get_summary()
-    saved_path = engine.export_summary("january_2023_consolidated_backtest.xlsx")
-    print_backtest_summary(
-        summary, len(engine.results), saved_path,
-        title="BILAN CONSOLIDÉ - JANVIER 2023 (TOUS TOURNOIS)",
-    )
+    path = engine.export_summary("january_2023_consolidated_backtest.xlsx", snapshot=snapshot)
+    print(f"{len(engine.results)} rencontres identifiées sans ambiguïté pour {len(files)} fiches.")
+    print_backtest_summary(summary, len(engine.results), path, "BILAN CONSOLIDÉ - JANVIER 2023")
+    return summary
 
 
 if __name__ == "__main__":

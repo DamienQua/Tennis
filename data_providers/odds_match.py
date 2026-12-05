@@ -9,13 +9,15 @@ from urllib.parse import quote
 import aiohttp
 from core.models import MatchAnalysisData
 from utils.helpers import normalize_text
+from utils.player_identity import names_match
 
 ODDS_TIMEOUT_SECONDS = 6.0
 
 _ESCAPED_JSON_MARKER_RE = re.compile(
-    r'\\"(?:home-name|away-name|isFinished|isLive|status)\\"', re.IGNORECASE
+    r'\\"(?:home-name|away-name|name|isFinished|isLive|status)\\"', re.IGNORECASE
 )
 _HOME_NAME_KEY_RE = re.compile(r'"home-name"\s*:')
+_MATCH_NAME_RE = re.compile(r'"name"\s*:\s*"([^"{}]+?\s[-–—]\s[^"{}]+)"')
 _EXCLUDED_BOOL_KEYS = {"isfinished", "is_finished", "finished", "islive", "is_live", "live"}
 _EXCLUDED_STATUS_KEYS = {"status", "event-stage-name", "stage", "eventstatus"}
 _EXCLUDED_STATUS_VALUES = {
@@ -31,9 +33,8 @@ _EXCLUDED_STATUS_VALUES = {
     "retired",
     "walkover",
 }
-_FINISHED_TEXT_RE = re.compile(
-    r'"(?:isFinished|is_finished|isLive|is_live)"\s*:\s*(?:true|"true"|1)\b'
-    r'|"(?:status|event-stage-name)"\s*:\s*"(?:finished|live|in progress|ended)"',
+_STATUS_PROPERTY_RE = re.compile(
+    r'"(' + '|'.join(sorted(_EXCLUDED_BOOL_KEYS | _EXCLUDED_STATUS_KEYS)) + r')"\s*:\s*',
     re.IGNORECASE,
 )
 
@@ -134,12 +135,12 @@ def _find_enclosing_brace_starts(text: str, pos: int, max_levels: int = 3) -> Li
     return starts
 
 
-def _count_home_names(obj: Any) -> int:
+def _event_count(obj: Any, event_key: str) -> int:
     if isinstance(obj, _JsonObj):
-        total = sum(1 for key, _ in obj.pairs if key == "home-name")
-        return total + sum(_count_home_names(val) for _, val in obj.pairs)
+        total = sum(1 for key, _ in obj.pairs if key == event_key)
+        return total + sum(_event_count(val, event_key) for _, val in obj.pairs)
     if isinstance(obj, list):
-        return sum(_count_home_names(item) for item in obj)
+        return sum(_event_count(item, event_key) for item in obj)
     return 0
 
 
@@ -164,12 +165,12 @@ def _extract_home_away(obj: Any) -> Tuple[Optional[str], Optional[str]]:
     return home, away
 
 
-def _decode_event_objects(prepared: str) -> List[_JsonObj]:
+def _decode_event_objects(prepared: str, marker: re.Pattern, event_key: str) -> List[_JsonObj]:
     """Décode tous les objets JSON d'événement contenant 'home-name' (ordre libre)."""
     decoded_objects: List[_JsonObj] = []
     seen_spans: set[Tuple[int, int]] = set()
 
-    for match in _HOME_NAME_KEY_RE.finditer(prepared):
+    for match in marker.finditer(prepared):
         candidate_starts = _find_enclosing_brace_starts(prepared, match.start(), max_levels=3)
         chosen: Optional[Tuple[int, int, _JsonObj]] = None
         for start_idx in candidate_starts:
@@ -180,7 +181,7 @@ def _decode_event_objects(prepared: str) -> List[_JsonObj]:
             if not isinstance(obj, _JsonObj) or end_idx <= match.start():
                 continue
             # Conserve le plus grand conteneur JSON qui correspond encore à UN seul événement
-            if _count_home_names(obj) == 1:
+            if _event_count(obj, event_key) == 1:
                 chosen = (start_idx, end_idx, obj)
             elif chosen is not None:
                 break
@@ -191,11 +192,11 @@ def _decode_event_objects(prepared: str) -> List[_JsonObj]:
                 decoded_objects.append(chosen[2])
 
     # Cas d'un fragment JSON valide sans accolades englobantes
-    if not decoded_objects and _HOME_NAME_KEY_RE.search(prepared):
+    if not decoded_objects and marker.search(prepared):
         wrapped = "{" + prepared.strip().strip(",") + "}"
         try:
             obj = _JSON_DECODER.decode(wrapped)
-            if isinstance(obj, _JsonObj) and _count_home_names(obj) >= 1:
+            if isinstance(obj, _JsonObj) and _event_count(obj, event_key) == 1:
                 decoded_objects.append(obj)
         except json.JSONDecodeError:
             pass
@@ -203,64 +204,19 @@ def _decode_event_objects(prepared: str) -> List[_JsonObj]:
     return decoded_objects
 
 
-def _extract_surname_and_initial(full_name: str) -> Tuple[str, str]:
-    norm = normalize_text(full_name).replace("-", " ")
-    parts = norm.split()
-    if not parts:
-        return "", ""
-    if len(parts) == 1:
-        return parts[0], ""
-    return parts[-1], parts[0][0]
-
-
-def _side_matches_player(side_text: str, full_name: str) -> bool:
-    """Vérifie qu'un côté ('Home' ou 'Away') correspond au joueur par frontières de mots."""
-    surname, first_init = _extract_surname_and_initial(full_name)
-    if not surname:
-        return False
-    norm_side = normalize_text(side_text).replace("-", " ")
-    if not re.search(rf"\b{re.escape(surname)}\b", norm_side):
-        return False
-    full_norm = normalize_text(full_name).replace("-", " ")
-    if full_norm in norm_side:
-        return True
-    if first_init:
-        side_tokens = [tok.rstrip(".") for tok in norm_side.split() if tok.rstrip(".") != surname]
-        if side_tokens and not any(tok.startswith(first_init) for tok in side_tokens):
-            return False
-    return True
-
-
 def _resolve_match_order(
     match_title: str, player_a_name: str, player_b_name: str
 ) -> Optional[bool]:
-    """Retourne True si player_a est Home (gauche), False si player_a est Away, None sinon."""
-    if not match_title or "/" in match_title:
+    """Accept an event only when its two sides identify one permutation."""
+    if "/" in match_title:
         return None
-
-    if " - " in match_title:
-        left, right = match_title.split(" - ", 1)
-        a_left = _side_matches_player(left, player_a_name)
-        b_right = _side_matches_player(right, player_b_name)
-        if a_left and b_right:
-            return True
-        a_right = _side_matches_player(right, player_a_name)
-        b_left = _side_matches_player(left, player_b_name)
-        if a_right and b_left:
-            return False
-        return None
-
-    norm_title = normalize_text(match_title).replace("-", " ")
-    sur_a, _ = _extract_surname_and_initial(player_a_name)
-    sur_b, _ = _extract_surname_and_initial(player_b_name)
-    if not sur_a or not sur_b or sur_a == sur_b:
-        return None
-
-    m_a = re.search(rf"\b{re.escape(sur_a)}\b", norm_title)
-    m_b = re.search(rf"\b{re.escape(sur_b)}\b", norm_title)
-    if not (m_a and m_b):
-        return None
-    return m_a.start() < m_b.start()
+    for separator in re.finditer(r"\s+[-–—]\s+|\s+vs\.?\s+", match_title, flags=re.I):
+        left, right = match_title[:separator.start()], match_title[separator.end():]
+        direct = names_match(left, player_a_name) and names_match(right, player_b_name)
+        reverse = names_match(left, player_b_name) and names_match(right, player_a_name)
+        if direct != reverse:
+            return direct
+    return None
 
 
 async def fetch_odds(
@@ -287,7 +243,19 @@ async def fetch_odds(
 
 def _has_json_events(text: str) -> bool:
     prepared = _prepare_json_text(text)
-    return bool(prepared and _HOME_NAME_KEY_RE.search(prepared))
+    return bool(_HOME_NAME_KEY_RE.search(prepared) or _MATCH_NAME_RE.search(prepared))
+
+
+def _event_title(obj: Any) -> str:
+    if isinstance(obj, _JsonObj):
+        for key, val in obj.pairs:
+            if key == "name" and isinstance(val, str):
+                return val
+            if (title := _event_title(val)):
+                return title
+    elif isinstance(obj, list):
+        return next((title for item in obj if (title := _event_title(item))), "")
+    return ""
 
 
 def _extract_json_events(text: str) -> List[Tuple[str, str, str]]:
@@ -295,13 +263,20 @@ def _extract_json_events(text: str) -> List[Tuple[str, str, str]]:
     prepared = _prepare_json_text(text)
     events: List[Tuple[str, str, str]] = []
 
-    for event_obj in _decode_event_objects(prepared):
+    split_sides = bool(_HOME_NAME_KEY_RE.search(prepared))
+    marker, event_key = (_HOME_NAME_KEY_RE, "home-name") if split_sides else (_MATCH_NAME_RE, "name")
+    for event_obj in _decode_event_objects(prepared, marker, event_key):
         if _is_event_excluded(event_obj):
             continue
-        home, away = _extract_home_away(event_obj)
-        if not (home and away):
-            continue
-        title = f"{home} - {away}"
+        if split_sides:
+            home, away = _extract_home_away(event_obj)
+            if not (home and away):
+                continue
+            title = f"{home} - {away}"
+        else:
+            title = _event_title(event_obj)
+            if not title:
+                continue
         if "/" in title:
             continue
         odds = _collect_event_odds(event_obj, ("maxOdds",))
@@ -343,7 +318,16 @@ def extract_data(text: str) -> Tuple[Optional[str], Optional[str], Optional[str]
         return events[0] if events else (None, None, None)
 
     prepared = _prepare_json_text(text)
-    if _FINISHED_TEXT_RE.search(prepared):
+    # For embedded HTML fragments decode individual status values with the
+    # same policy as complete events. Malformed metadata is not actionable.
+    for field in _STATUS_PROPERTY_RE.finditer(prepared):
+        try:
+            value, _ = _JSON_DECODER.raw_decode(prepared, field.end())
+        except json.JSONDecodeError:
+            return None, None, None
+        if _is_event_excluded(_JsonObj([(field.group(1), value)])):
+            return None, None, None
+    if len(re.findall(r'"name"\s*:', prepared)) > 1:
         return None, None, None
     name = _extract_match_name(text)
     if name and "/" in name:
@@ -436,6 +420,11 @@ def apply_odds_data(html1: str, html2: str, match: MatchAnalysisData) -> MatchAn
     if not process_odds(html1, match):
         process_odds(html2, match)
 
+    return update_model_favorite(match)
+
+
+def update_model_favorite(match: MatchAnalysisData) -> MatchAnalysisData:
+    """Assign the model bonus once model odds have been calculated."""
     odds_a, odds_b = match.player_a.model_odds, match.player_b.model_odds
     if odds_a < odds_b:
         match.confidence.model_fav_bonus = (40.0, 0.0)

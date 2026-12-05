@@ -5,13 +5,13 @@ from datetime import datetime
 import logging
 import os
 import sqlite3
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from core.models import MatchAnalysisData
-from core.player_extractor import PlayerExtractor
-from utils.helpers import canonicalize_match_url, extract_match_id, normalize_text, safe_float
+from utils.helpers import canonicalize_match_url, extract_match_id, safe_float
+from utils.player_identity import names_match, resolve_name
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ EXCEL_HEADERS = [
     "Cote Prise",
     "Cote Clôture",
     "CLV (%)",
-    "Cote Modèle",
+    "Cote Modèle (avec marge)",
     "Probabilité Modèle",
     "EV (%)",
     "Écart ELO",
@@ -42,71 +42,8 @@ EXCEL_HEADERS = [
 ]
 
 
-def _normalize_player_name(name: str) -> str:
-    alias = PlayerExtractor.PLAYER_ALIASES.get((name or "").strip(), (name or "").strip())
-    return normalize_text(alias)
-
-
-def _split_name_for_matching(norm_name: str) -> Tuple[str, str, bool]:
-    """Retourne (nom_de_famille, prenom_ou_initiale, est_abrege)."""
-    tokens = [tok.strip(".") for tok in norm_name.replace("-", " ").split() if tok.strip(".")]
-    if not tokens:
-        return "", "", False
-    if len(tokens) == 1:
-        return tokens[0], "", True
-    # Format Tennis-Data : "pliskova k" ou "cerundolo j m"
-    if len(tokens[-1]) == 1:
-        idx = len(tokens) - 1
-        while idx > 0 and len(tokens[idx - 1]) == 1:
-            idx -= 1
-        surname = " ".join(tokens[:idx]) if idx > 0 else tokens[0]
-        given = "".join(tokens[idx:])
-        return surname, given, True
-    # Format "k pliskova" / "j m cerundolo" / "karolina pliskova"
-    is_abbrev = len(tokens[0]) == 1
-    if is_abbrev:
-        idx = 0
-        while idx < len(tokens) - 1 and len(tokens[idx]) == 1:
-            idx += 1
-        given = "".join(tokens[:idx])
-        surname = " ".join(tokens[idx:])
-        return surname, given, True
-    return tokens[-1], tokens[0], False
-
-
 def _winner_matches(selected_player: str, winner_name: str) -> bool:
-    """Compare strictement deux noms complets ; tolère les initiales uniquement si abrégé."""
-    sel_norm = _normalize_player_name(selected_player)
-    win_norm = _normalize_player_name(winner_name)
-    if not sel_norm or not win_norm:
-        return False
-
-    sel_clean = " ".join(tok.strip(".") for tok in sel_norm.split() if tok.strip("."))
-    win_clean = " ".join(tok.strip(".") for tok in win_norm.split() if tok.strip("."))
-    if sel_clean == win_clean:
-        return True
-
-    sel_sur, sel_given, sel_abbrev = _split_name_for_matching(sel_norm)
-    win_sur, win_given, win_abbrev = _split_name_for_matching(win_norm)
-
-    if not sel_sur or not win_sur:
-        return False
-
-    # Deux noms complets : exige même patronyme ET même prénom complet (évite Karolina == Kristyna)
-    if not sel_abbrev and not win_abbrev:
-        return sel_sur == win_sur and sel_given == win_given
-
-    # Au moins une entrée est réellement abrégée : patronyme identique + préfixe d'initiale cohérent
-    if sel_sur != win_sur:
-        return False
-    if not sel_given or not win_given:
-        return True
-    if sel_abbrev and win_abbrev:
-        return sel_given == win_given or sel_given.startswith(win_given) or win_given.startswith(sel_given)
-
-    full_given = win_given if sel_abbrev else sel_given
-    abbr_given = sel_given if sel_abbrev else win_given
-    return full_given.startswith(abbr_given[0])
+    return names_match(selected_player, winner_name, allow_surname=True)
 
 
 class TennisDatabase:
@@ -426,51 +363,42 @@ class TennisDatabase:
 
     def settle_bet(
         self, match_url: str, winner_name: str, is_void: bool = False
-    ) -> None:
+    ) -> bool:
         canon = canonicalize_match_url(match_url)
         with self._session() as conn:
             row = conn.execute(
                 """
                 SELECT id, player_a, player_b, selected_player, book_odds, kelly_stake_pct
-                FROM bets WHERE rtrim(match_url, '/') = ?
+                FROM bets WHERE rtrim(match_url, '/') = ? AND status = 'En attente'
                 """,
                 (canon,),
             ).fetchone()
             if not row:
-                return
+                return False
 
             if is_void:
                 status = "Remboursé"
                 profit = 0.0
             else:
-                sel = row["selected_player"] or ""
-                pa = row["player_a"] or ""
-                pb = row["player_b"] or ""
-                other = pb if _winner_matches(sel, pa) and not _winner_matches(sel, pb) else pa
-
-                match_sel = _winner_matches(sel, winner_name)
-                match_other = bool(other) and _winner_matches(other, winner_name)
-                if match_sel and match_other:
-                    logger.warning(
-                        "Règlement refusé (vainqueur ambigu %r entre %r et %r) : %s",
-                        winner_name,
-                        pa,
-                        pb,
-                        canon,
-                    )
-                    return
-
-                won = match_sel
+                players = (row["player_a"] or "", row["player_b"] or "")
+                chosen = resolve_name(row["selected_player"] or "", players, allow_surname=True)
+                winner = resolve_name(winner_name, players, allow_surname=True)
+                if chosen is None or winner is None:
+                    logger.warning("Règlement refusé : identité non résolue pour %s", canon)
+                    return False
+                winner_name = winner
+                won = chosen == winner
                 stake = row["kelly_stake_pct"] or 1.0
                 status = "Gagné" if won else "Perdu"
                 profit = (
                     round(stake * (row["book_odds"] - 1.0), 2) if won else round(-stake, 2)
                 )
 
-            conn.execute(
-                "UPDATE bets SET status = ?, winner = ?, profit_units = ? WHERE id = ?",
+            cursor = conn.execute(
+                "UPDATE bets SET status = ?, winner = ?, profit_units = ? WHERE id = ? AND status = 'En attente'",
                 (status, winner_name, profit, row["id"]),
             )
+            return cursor.rowcount == 1
 
     def get_roi_summary(self) -> Dict[str, Any]:
         query = """

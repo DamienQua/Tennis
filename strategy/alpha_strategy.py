@@ -25,7 +25,8 @@ def _safe_float(val: Any) -> float:
         return 0.0
 
 
-def _calculate_probabilities(model_1: float, model_2: float) -> Tuple[float, float]:
+def model_probabilities(model_1: float, model_2: float) -> Tuple[float, float]:
+    """Probabilités normalisées à partir des cotes internes avec marge."""
     if model_1 < MIN_VALID_MODEL_ODDS or model_2 < MIN_VALID_MODEL_ODDS:
         return 0.0, 0.0
     p1_raw = MODEL_MARGIN / model_1
@@ -147,10 +148,10 @@ def evaluate_alpha_strategy(*args, **kwargs) -> Dict[str, Any]:
     data_valid = (
         stats_complete
         and min(pa.model_odds, pb.model_odds) >= MIN_VALID_MODEL_ODDS
-        and min(pa.book_odds, pb.book_odds) > 1.01
+        and min(pa.book_odds, pb.book_odds) > 1.0
         and min(pa.elo, pb.elo) > 0
     )
-    probs = _calculate_probabilities(pa.model_odds, pb.model_odds)
+    probs = model_probabilities(pa.model_odds, pb.model_odds)
     diffs = (pa.elo - pb.elo, pb.elo - pa.elo)
     cand_1 = _check_candidate(probs[0], pa.book_odds, diffs[0])
     cand_2 = _check_candidate(probs[1], pb.book_odds, diffs[1])

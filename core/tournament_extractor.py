@@ -2,11 +2,35 @@
 
 from datetime import datetime, timezone
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from collections.abc import Mapping, Sequence
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
-import jaro
-import numpy as np
 from utils.helpers import parse_english_date
+
+TournamentCatalog = Mapping[str, str] | Sequence[str]
+_SITE = "https://tennisinsight.com"
+_SURFACE_SUFFIX = re.compile(
+    r"\s+-\s+(?P<surface>(?:Indoor\s+|Outdoor\s+)?(?:Hard|Clay|Grass|Carpet))(?:\s+Court)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def tournament_link(href: str) -> str:
+    """URL canonique d'une fiche tournoi du fournisseur, ou chaîne vide."""
+    url = urlsplit(urljoin(_SITE, href))
+    path = url.path.rstrip("/")
+    if url.netloc != "tennisinsight.com" or not re.fullmatch(r"/tournament/\d+/[\w-]+", path):
+        return ""
+    return _SITE + path
+
+
+def parse_tournament_heading(text: str) -> Optional[Tuple[str, str]]:
+    match = _SURFACE_SUFFIX.search(text.strip())
+    if not match:
+        return None
+    name = text.strip()[:match.start()].split(" (")[0].strip()
+    return (name, match["surface"].title().removeprefix("Outdoor ")) if name else None
 
 _SIGNED_NUM_RE = re.compile(r"([+\-]?\d+(?:\.\d+)?)")
 _FINISHED_RE = re.compile(r"\b(?:def\.(?=\s|$)|defeated\b)", re.IGNORECASE)
@@ -42,6 +66,17 @@ def _extract_signed_float(text: str) -> Optional[float]:
         return None
 
 
+def _read_bio_pair(data: BeautifulSoup, selectors: tuple[str, str]) -> tuple[str, str]:
+    elements = [data.select_one(selector) for selector in selectors]
+    return tuple(el.get_text(" ", strip=True) if el else "" for el in elements)
+
+
+def _decimal_pair_favorite(a: float, b: float) -> List[int]:
+    if not (a > 1 and b > 1):
+        return [0, 0]
+    return [int(a < b), int(b < a)]
+
+
 def _strip_noise_blocks(soup: BeautifulSoup) -> BeautifulSoup:
     """Retourne un clone nettoyé des blocs H2H, navigation et sidebars (autres matchs)."""
     clone = BeautifulSoup(str(soup), "lxml")
@@ -70,38 +105,14 @@ def extract_match_status_blocks(
 
     clone = _strip_noise_blocks(soup)
 
-    for el in clone.find_all(class_="match-time"):
-        txt = el.get_text(" ", strip=True)
-        if txt:
-            blocks["time"].append(txt)
-
-    for el in clone.find_all(class_="match-score"):
-        txt = el.get_text(" ", strip=True)
-        if txt:
-            blocks["score"].append(txt)
-
-    header_classes = ("match-preview-header", "match-header", "match-result", "match-summary")
-    seen_headers: set[str] = set()
-    for cls_name in header_classes:
-        for el in clone.find_all(class_=cls_name):
-            for candidate in (el, el.parent):
-                if not candidate or candidate.name in ("body", "html", "[document]"):
-                    continue
-                txt = candidate.get_text(" ", strip=True)
-                if txt and len(txt) <= 1000 and txt not in seen_headers:
-                    seen_headers.add(txt)
-                    blocks["header"].append(txt)
-
-    # Ajoute aussi le parent compact de match-time / match-score (peut porter un résultat adjacent)
-    for cls_name in ("match-score", "match-time"):
-        for el in clone.find_all(class_=cls_name):
-            parent = el.parent
-            if parent and parent.name not in ("body", "html", "[document]"):
-                txt = parent.get_text(" ", strip=True)
-                if txt and len(txt) <= 1000 and txt not in seen_headers:
-                    seen_headers.add(txt)
-                    blocks["header"].append(txt)
-
+    # Un commentaire ou une rencontre voisine dans le parent n'est pas un résultat.
+    selectors = {
+        "time": ".match-time",
+        "score": ".match-score",
+        "header": ".match-preview-header, .match-header, .match-result, .match-summary, .result-banner",
+    }
+    for key, selector in selectors.items():
+        blocks[key] = [node.get_text(" ", strip=True) for node in clone.select(selector)]
     return blocks
 
 
@@ -155,38 +166,24 @@ class TournamentExtractor:
         parts = [part for part in match_url.split("/") if part]
         return parts[-2] if len(parts) >= 2 else match_url
 
-    @staticmethod
-    def _infer_surface_from_text(text: str) -> str:
-        low = text.lower()
-        if "indoor" in low:
-            return "Indoor Hard"
-        if "grass" in low:
-            return "Grass"
-        if "clay" in low:
-            return "Clay"
-        return "Hard"
-
     @classmethod
     def determine_tournament_and_surface(
-        cls, match_url: str, tournaments: Sequence[str]
+        cls, match_url: str, tournaments: TournamentCatalog
     ) -> Tuple[str, str]:
         """Détermine le nom du tournoi et la surface."""
         slug = cls.extract_tournament_slug(match_url)
-        if tournaments is not None and len(tournaments) > 0:
-            t_list = list(tournaments)
-            scores = np.array(
-                [jaro.jaro_winkler_metric(slug, t.split(" (")[0].lower()) for t in t_list],
-                dtype=float,
-            )
-            tour_str = t_list[int(scores.argmax())]
-            tour = tour_str.split(" (")[0]
-            if "- " in tour_str:
-                surface = tour_str.split("- ")[1].split(" Court")[0].strip()
-            else:
-                surface = cls._infer_surface_from_text(tour_str)
-            return tour, surface
-        clean_tour = slug.replace("-", " ").title()
-        return clean_tour, cls._infer_surface_from_text(clean_tour)
+        # Compatibilité avec les anciens appelants passant une liste de titres.
+        # Ne jamais substituer le tournoi le plus ressemblant ni inventer du dur.
+        key = re.split(r"-(?:atp|wta)(?:-\d+)?$", slug.lower())[0]
+        titles = tournaments.values() if isinstance(tournaments, Mapping) else tournaments
+        candidates = set()
+        for title in titles:
+            metadata = parse_tournament_heading(title)
+            if metadata and re.sub(r"\W+", "-", metadata[0].lower()).strip("-") in {key, slug}:
+                candidates.add(metadata)
+        if len(candidates) == 1:
+            return candidates.pop()
+        return slug.replace("-", " ").title(), ""
 
     @staticmethod
     def parse_player_rankings(data: BeautifulSoup) -> List[int]:
@@ -202,59 +199,26 @@ class TournamentExtractor:
         return rankings
 
     @staticmethod
-    def _compare_lower_is_fav(left_val: float, right_val: float) -> List[int]:
-        if left_val < right_val:
-            return [1, 0]
-        if left_val > right_val:
-            return [0, 1]
-        return [0, 0]
-
-    @classmethod
     def who_is_favorite(
-        cls,
         data: Optional[BeautifulSoup],
         book_odds: Optional[Tuple[float, float]] = None,
     ) -> List[int]:
         """Identifie le favori via cotes moneyline validées, sinon depuis mp_bio (handicap/cote)."""
-        if book_odds and len(book_odds) == 2:
-            o_a, o_b = float(book_odds[0] or 0.0), float(book_odds[1] or 0.0)
-            if o_a > 1.01 and o_b > 1.01 and o_a != o_b:
-                return cls._compare_lower_is_fav(o_a, o_b)
-
-        try:
-            left_box = data.find(class_="mp_bio_left") if data else None
-            right_box = data.find(class_="mp_bio_right") if data else None
-            if not left_box or not right_box:
-                return [0, 0]
-            left_items = [li.get_text(" ", strip=True) for li in left_box.find_all("li")]
-            right_items = [li.get_text(" ", strip=True) for li in right_box.find_all("li")]
-            if not left_items or not right_items:
-                return [0, 0]
-
-            for l_txt, r_txt in zip(left_items, right_items):
-                l_low, r_low = l_txt.lower(), r_txt.lower()
-                is_odds = ("$" in l_txt and "$" in r_txt) or (
-                    ("odds" in l_low or "moneyline" in l_low)
-                    and ("odds" in r_low or "moneyline" in r_low)
-                )
-                if is_odds:
-                    l_val = _extract_signed_float(l_txt)
-                    r_val = _extract_signed_float(r_txt)
-                    if l_val is not None and r_val is not None and l_val > 1.0 and r_val > 1.0:
-                        return cls._compare_lower_is_fav(l_val, r_val)
-
-            l_last, r_last = left_items[-1], right_items[-1]
-            l_val = _extract_signed_float(l_last)
-            r_val = _extract_signed_float(r_last)
-            if l_val is None or r_val is None or l_val == r_val:
-                return [0, 0]
-
-            if "%" in l_last and "%" in r_last:
-                return [1, 0] if l_val > r_val else [0, 1]
-
-            return cls._compare_lower_is_fav(l_val, r_val)
-        except (ValueError, IndexError, AttributeError):
+        if book_odds and min(book_odds) > 1:
+            return _decimal_pair_favorite(*book_odds)
+        if data is None:
             return [0, 0]
+        moneyline = _read_bio_pair(data, (".mp_bio_left .odds-playerA", ".mp_bio_right .odds-playerB"))
+        a, b = (_extract_signed_float(txt) or 0 for txt in moneyline)
+        if min(a, b) > 1:
+            return _decimal_pair_favorite(a, b)
+        left, right = _read_bio_pair(data, (".mp_bio_left li:last-child", ".mp_bio_right li:last-child"))
+        a, b = _extract_signed_float(left), _extract_signed_float(right)
+        if a is None or b is None:
+            return [0, 0]
+        if "%" in left and "%" in right:
+            return [int(a > b), int(b > a)]
+        return [int(a < b), int(b < a)]
 
     @staticmethod
     def check_match_prematch_status(
@@ -274,7 +238,10 @@ class TournamentExtractor:
             all_scores.extend(blocks["score"])
             all_headers.extend(blocks["header"])
 
-        # 1. Score présent dans .match-score -> match terminé (ou déjà engagé avec score)
+        if any(marker in txt.lower() for txt in (*all_times, *all_scores, *all_headers)
+               for marker in _LIVE_MARKERS):
+            return False, "match_live"
+        # Un score sans marqueur live bloque aussi les analyses avant-match.
         for score_txt in all_scores:
             if _SCORE_RE.search(score_txt):
                 return False, "match_finished"
@@ -283,12 +250,6 @@ class TournamentExtractor:
         for txt in (*all_headers, *all_times):
             if _FINISHED_RE.search(txt):
                 return False, "match_finished"
-
-        # 3. Marqueurs live
-        for txt in (*all_times, *all_scores, *all_headers):
-            low = txt.lower()
-            if any(marker in low for marker in _LIVE_MARKERS):
-                return False, "match_live"
 
         # 4. Horaire programmé (.match-time prioritaire, puis en-tête match)
         for txt in (*all_times, *all_headers):

@@ -1,237 +1,109 @@
-"""Vérification automatique des résultats, forfaits/abandons et CLV."""
+"""Règlement à partir des résultats du match et suivi des cotes avant son début."""
 
 import asyncio
 import logging
 import re
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
+
 import aiohttp
 from bs4 import BeautifulSoup
 from core.models import MatchAnalysisData, PlayerStats
-from core.player_extractor import PlayerExtractor
-from core.tournament_extractor import (
-    _strip_noise_blocks,
-    check_match_prematch_status,
-    extract_match_status_blocks,
-)
+from core.tournament_extractor import _strip_noise_blocks, check_match_prematch_status
 from data_providers.odds_match import odds_match
-from utils.helpers import normalize_text
+from utils.helpers import extract_match_id, normalize_text
+from utils.player_identity import resolve_name
 
 if TYPE_CHECKING:
     from core.database import TennisDatabase
 
 logger = logging.getLogger(__name__)
-
+_STATS_URL = "https://tennisinsight.com/wp-admin/admin-ajax.php"
 _LIVE_MARKERS = ("in progress", "live now", "live score")
-_DEF_RE = re.compile(r"\b(?:def\.(?=\s|$)|defeated\b)", re.IGNORECASE)
-_SCORE_RE = re.compile(r"(?:\b\d{1,2}-\d{1,2}\b|\bw/o\b|\bwalkover\b|\bret\.)", re.IGNORECASE)
-
-
-def _full_name_variants(player_name: str) -> Tuple[str, ...]:
-    """Retourne les variantes nom complet (original + alias), sans patronyme isolé."""
-    raw = (player_name or "").strip()
-    if not raw:
-        return ()
-    alias = PlayerExtractor.PLAYER_ALIASES.get(raw, raw)
-    variants = []
-    for name in (raw, alias):
-        norm = normalize_text(name)
-        if norm and norm not in variants:
-            variants.append(norm)
-    return tuple(variants)
-
-
-def _surname(player_name: str) -> str:
-    parts = normalize_text(player_name).split()
-    return parts[-1] if parts else ""
-
-
-def _initial_surname_variants(player_name: str) -> Tuple[str, ...]:
-    """Retourne les formes abrégées type 'f cerundolo' / 'j m cerundolo'."""
-    parts = normalize_text(player_name).split()
-    if len(parts) < 2:
-        return ()
-    sur = parts[-1]
-    variants = [f"{parts[0][0]} {sur}"]
-    if len(parts) >= 3:
-        initials = " ".join(p[0] for p in parts[:-1])
-        variants.append(f"{initials} {sur}")
-    return tuple(dict.fromkeys(variants))
-
-
-def _variants_in_segment(variants: Tuple[str, ...], segment: str) -> bool:
-    norm_seg = normalize_text(segment).replace(".", " ")
-    norm_seg = re.sub(r"\s+", " ", norm_seg).strip()
-    for variant in variants:
-        if variant and re.search(rf"\b{re.escape(variant)}\b", norm_seg):
-            return True
-    return False
-
-
-def _extract_outcome_segments(soup: BeautifulSoup) -> Tuple[List[str], List[str]]:
-    """Extrait les blocs candidats de résultat et les textes .match-score sans H2H/sidebars."""
-    blocks = extract_match_status_blocks(soup)
-    candidates: List[str] = []
-    seen: set[str] = set()
-
-    def _add(txt: str) -> None:
-        cleaned = (txt or "").strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            candidates.append(cleaned)
-
-    for txt in (*blocks["header"], *blocks["score"], *blocks["time"]):
-        _add(txt)
-
-    # Cherche aussi un résultat 'def.'/'defeated' dans le contenu principal nettoyé
-    # (couvre le cas d'un résultat adjacent à l'en-tête joueur ou hors match-preview-header)
-    clean_soup = _strip_noise_blocks(soup)
-    for node in clean_soup.find_all(string=_DEF_RE):
-        parent = node.parent
-        for elem in (parent, getattr(parent, "parent", None)):
-            if not elem or elem.name in ("body", "html", "[document]"):
-                continue
-            txt = elem.get_text(" ", strip=True)
-            if txt and len(txt) <= 1000:
-                _add(txt)
-
-    if not candidates:
-        fallback = clean_soup.get_text(" ", strip=True)[:2000]
-        if fallback:
-            _add(fallback)
-
-    return candidates, blocks["score"]
+_DEF_RE = re.compile(r"\s+(?:d\.|def\.|defeated)\s+", re.IGNORECASE)
+_SCORE_OR_END = re.compile(r"\b(?:\d{1,2}-\d{1,2}|w/o|walkover|ret(?:\.|ired)?)\b", re.I)
+_SET_SCORE = re.compile(r"\b(\d{1,2})-(\d{1,2})\b")
+_MAIN_RESULTS = ".match-preview-header, .match-header, .match-result, .result-banner, .match-score"
+Outcome = Tuple[Optional[str], bool]
 
 
 def _is_match_live(text: str) -> bool:
-    """Détecte si la rencontre est actuellement en cours afin de préserver la CLV pré-match."""
-    low = (text or "").lower()
-    return any(marker in low for marker in _LIVE_MARKERS)
+    return any(marker in text.lower() for marker in _LIVE_MARKERS)
 
 
 def _is_void_outcome(text: str) -> bool:
-    """Détecte un forfait (w/o) ou un abandon avant la fin du 1er set."""
-    low = (text or "").lower()
+    """Rembourse les forfaits et les abandons avant le premier set complet."""
+    low = text.lower()
     if "w/o" in low or "walkover" in low:
         return True
-    if "ret." in low or "retired" in low:
-        completed_sets = re.findall(r"\b(?:6-[0-4]|7-[56]|[0-4]-6|[56]-7)\b", text)
-        return len(completed_sets) == 0
-    return False
+    if not re.search(r"\bret(?:ired)?\b", low):
+        return False
+    for a, b in _SET_SCORE.findall(low):
+        high, low_games = sorted((int(a), int(b)), reverse=True)
+        if (high >= 6 and high - low_games >= 2) or (high == 7 and low_games == 6):
+            return False
+    return True
 
 
-def _extract_fallback_winner(before_segment: str) -> Optional[str]:
-    """Extrait le nom Unicode du vainqueur juste avant 'def.'/'defeated'."""
-    cleaned = re.sub(r"[\(\[][^)\]]*[\)\]]", " ", before_segment).strip()
-    match_name = re.search(
-        r"([^\W\d_][\w'\-\.]*(?:\s+[^\W\d_][\w'\-\.]*){0,3})\s*$",
-        cleaned,
-        flags=re.UNICODE,
-    )
-    return match_name.group(1).strip() if match_name else None
+def _page_soup(html: str) -> BeautifulSoup:
+    soup = _strip_noise_blocks(BeautifulSoup(html or "", "lxml"))
+    # Même une classe officielle citée dans un commentaire n'est pas un résultat.
+    for node in soup.select('[class*="comment" i], [class*="insight-entry" i], .insights, .user-insight'):
+        node.decompose()
+    return soup
 
 
-def _resolve_winner_from_pair(
-    before: str, after: str, player_a: str, player_b: str
-) -> Optional[str]:
-    """Identifie le vainqueur sans ambiguïté (priorité noms complets, rejet si homonymie ambiguë)."""
-    seg_before = before[-120:]
-    seg_after = after[:120]
-
-    a_full_b = _variants_in_segment(_full_name_variants(player_a), seg_before)
-    b_full_b = _variants_in_segment(_full_name_variants(player_b), seg_before)
-    if a_full_b and not b_full_b:
-        return player_a
-    if b_full_b and not a_full_b:
-        return player_b
-    if a_full_b and b_full_b:
-        return None
-
-    a_init_b = _variants_in_segment(_initial_surname_variants(player_a), seg_before)
-    b_init_b = _variants_in_segment(_initial_surname_variants(player_b), seg_before)
-    if a_init_b and not b_init_b:
-        return player_a
-    if b_init_b and not a_init_b:
-        return player_b
-    if a_init_b and b_init_b:
-        return None
-
-    sur_a, sur_b = _surname(player_a), _surname(player_b)
-    if not sur_a or not sur_b or sur_a == sur_b:
-        return None
-
-    a_sur_b = _variants_in_segment((sur_a,), seg_before)
-    b_sur_b = _variants_in_segment((sur_b,), seg_before)
-    a_sur_a = _variants_in_segment((sur_a,), seg_after)
-    b_sur_a = _variants_in_segment((sur_b,), seg_after)
-
-    if a_sur_b and not b_sur_b and (b_sur_a or not a_sur_a):
-        return player_a
-    if b_sur_b and not a_sur_b and (a_sur_a or not b_sur_a):
-        return player_b
-    return None
-
-
-def _resolve_winner_from_winner_marker(
-    soup: BeautifulSoup, player_a: str, player_b: str
-) -> Optional[str]:
-    """Identifie un vainqueur via une balise DOM dédiée (.winner/.won) lorsque match-score existe."""
-    if not player_a or not player_b:
-        return None
-    clean_soup = _strip_noise_blocks(soup)
-    winner_nodes = clean_soup.find_all(
-        class_=lambda c: bool(c)
-        and any(
-            tok in ("winner", "match-winner", "player-winner", "won")
-            for tok in (c if isinstance(c, list) else str(c).split())
-        )
-    )
-    matched: set[str] = set()
-    for node in winner_nodes:
-        txt = node.get_text(" ", strip=True)
-        resolved = _resolve_winner_from_pair(txt, "", player_a, player_b)
-        if resolved:
-            matched.add(resolved)
-    return next(iter(matched)) if len(matched) == 1 else None
-
-
-def _parse_match_outcome(
-    html: str, player_a: str = "", player_b: str = ""
-) -> Tuple[Optional[str], bool]:
-    """Retourne (nom_vainqueur, is_void) si le match est terminé, sinon (None, False)."""
-    soup = BeautifulSoup(html or "", "lxml")
-    segments, score_texts = _extract_outcome_segments(soup)
-    combined_score_ctx = " ".join(score_texts)
-
-    for seg in segments:
-        def_match = _DEF_RE.search(seg)
-        if not def_match:
-            continue
-        before = seg[:def_match.start()].strip()
-        after = seg[def_match.end():].strip()
-        is_void = _is_void_outcome(f"{seg} {combined_score_ctx}")
-
-        if player_a and player_b:
-            winner = _resolve_winner_from_pair(before, after, player_a, player_b)
-            if winner:
-                return winner, is_void
-            continue
-
-        winner = _extract_fallback_winner(before[-120:])
-        if winner:
-            return winner, is_void
-
-    if any(_SCORE_RE.search(s) for s in score_texts):
-        marker_winner = _resolve_winner_from_winner_marker(soup, player_a, player_b)
-        if marker_winner:
-            return marker_winner, _is_void_outcome(combined_score_ctx)
-
+def _result_from_text(text: str, players: tuple[str, str], score: str) -> Outcome:
+    """N'accepte un résultat que si ses deux côtés désignent les deux participants."""
+    for delimiter in _DEF_RE.finditer(text):
+        left = text[:delimiter.start()].rsplit(":", 1)[-1].strip()
+        right = _SCORE_OR_END.split(text[delimiter.end():], maxsplit=1)[0].strip()
+        winner = resolve_name(left, players, allow_surname=True)
+        loser = resolve_name(right, players, allow_surname=True)
+        if winner and loser and winner != loser:
+            return winner, _is_void_outcome(f"{text} {score}")
     return None, False
+
+
+def _outcome_from_nodes(nodes, players: tuple[str, str], score: str) -> Outcome:
+    results = {_result_from_text(node.get_text(" ", strip=True), players, score) for node in nodes}
+    results.discard((None, False))
+    return results.pop() if len(results) == 1 else (None, False)
+
+
+def _score_text(soup: BeautifulSoup) -> str:
+    return " ".join(node.get_text(" ", strip=True) for node in soup.select(".match-score"))
+
+
+def _page_result(soup: BeautifulSoup, players: tuple[str, str]) -> Outcome:
+    return _outcome_from_nodes(soup.select(_MAIN_RESULTS), players, _score_text(soup))
+
+
+def _parse_match_outcome(html: str, player_a: str = "", player_b: str = "") -> Outcome:
+    """Lecture des seuls blocs dédiés de la page, sans inférence par ordre d'affichage."""
+    return _page_result(_page_soup(html), (player_a, player_b))
+
+
+async def _stats_result(
+    session: aiohttp.ClientSession, match_id: str, players: tuple[str, str], page_score: str
+) -> Outcome:
+    async with session.post(_STATS_URL, data={"action": "showMatchStats", "matchID": match_id}) as resp:
+        if resp.status != 200:
+            return None, False
+        soup = BeautifulSoup(await resp.text(), "lxml")
+    # Le serveur peut répondre 200 avec un panneau vide, expiré ou pour un autre match.
+    panel = soup.find(id=f"modal-match-stats-{match_id}")
+    if not panel:
+        return None, False
+    header = panel.select_one(".match-stats .modal-body .col-xs-12.text-center")
+    if not header:
+        return None, False
+    scores = [node.get_text(" ", strip=True) for node in header.find_all("h4", recursive=False)]
+    return _outcome_from_nodes(header.find_all("h3", recursive=False), players, " ".join([page_score, *scores]))
 
 
 async def _refresh_clv_for_pending(
     session: aiohttp.ClientSession, db: "TennisDatabase", bet: dict
 ) -> None:
-    """Met à jour la cote de clôture et la CLV tant que le match n'a pas débuté."""
     temp_match = MatchAnalysisData(
         match_url=bet["match_url"],
         player_a=PlayerStats(name=bet["player_a"]),
@@ -252,23 +124,26 @@ async def _check_single_bet(
         async with session.get(url) as resp:
             if resp.status != 200:
                 return False
-            html = await resp.text()
-
-        winner, is_void = _parse_match_outcome(
-            html, player_a=bet.get("player_a", ""), player_b=bet.get("player_b", "")
-        )
-        if winner:
-            db.settle_bet(url, winner, is_void=is_void)
-            status_lbl = (
-                "Remboursé (w/o ou ret. 1er set)" if is_void else f"Vainqueur : {winner}"
-            )
-            logger.info("Résultat mis à jour : %s -> %s", url, status_lbl)
-            return True
-
-        soup = BeautifulSoup(html, "lxml")
-        is_prematch, _ = check_match_prematch_status(soup, None)
-        if is_prematch:
+            soup = _page_soup(await resp.text())
+        # Un score partiel dans .match-score ne doit pas masquer un marqueur live explicite.
+        if any(_is_match_live(n.get_text(" ", strip=True)) for n in soup.select(_MAIN_RESULTS + ", .match-time")):
+            return False
+        prematch, status = check_match_prematch_status(soup, None)
+        if prematch:
             await _refresh_clv_for_pending(session, db, bet)
+            return False
+        if status == "match_live":
+            return False
+
+        players = bet["player_a"], bet["player_b"]
+        winner, is_void = _page_result(soup, players)
+        if not winner and status == "match_finished":
+            match_id = extract_match_id(url)
+            if match_id:
+                winner, is_void = await _stats_result(session, match_id, players, _score_text(soup))
+        if winner and db.settle_bet(url, winner, is_void=is_void):
+            logger.info("Résultat enregistré pour %s : %s%s", url, winner, " (remboursé)" if is_void else "")
+            return True
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         logger.warning("Impossible de vérifier %s : %s", url, err)
     return False

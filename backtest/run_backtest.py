@@ -3,19 +3,24 @@
 import asyncio
 import os
 import sys
-import time
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from urllib.parse import urlsplit
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import aiohttp
 import pandas as pd
-from analysis.compare_players import compare_players
+from bs4 import BeautifulSoup
+from backtest.archive_match import rebuild_historical_match as _apply_historical_elo_and_recompute
+from backtest.archive_snapshot import ArchiveSnapshot
+from backtest.historical_odds import HistoricalOddsProvider
 from backtest.backtest_engine import BacktestEngine, print_backtest_summary
 from backtest.point_in_time_stats import PointInTimeStats
 from backtest.tournament_crawler import TournamentCrawler
-from core.analyze_match import analyze_match
-from core.models import MatchAnalysisData
+from core.player_extractor import PlayerExtractor
+from core.tournament_extractor import extract_match_status_blocks
+from utils.helpers import extract_match_id, fetch_with_retry
 from main import login
 
 os.environ.pop("SSLKEYLOGFILE", None)
@@ -43,111 +48,57 @@ JANUARY_2023_TOURNAMENTS = [
 ]
 
 
+__all__ = ["run_tournament_backtest", "run_january_2023_backtest", "_apply_historical_elo_and_recompute"]
+
+
 def _load_historical_stats(gender: str, data_dir: str = "backtest/data") -> PointInTimeStats:
-    """Construit un moteur ELO strictement historique depuis les archives locales."""
-    frames = []
-    for year in (2022, 2023, 2024, 2025, 2026):
-        path = os.path.join(data_dir, f"{gender.lower()}_{year}.xlsx")
-        if os.path.exists(path):
-            frames.append(pd.read_excel(path))
-    combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    return PointInTimeStats(combined)
+    """Charge les classeurs locaux (compatibilité des outils d'analyse)."""
+    from pathlib import Path
+    frames = [pd.read_excel(path) for path in sorted(Path(data_dir).glob(f"{gender}_[0-9][0-9][0-9][0-9].xlsx"))]
+    return PointInTimeStats(pd.concat(frames, ignore_index=True) if frames else pd.DataFrame())
 
 
-def _apply_historical_elo_and_recompute(
-    match_data: MatchAnalysisData,
-    stats_engine: PointInTimeStats,
-    cutoff_date: pd.Timestamp,
-) -> MatchAnalysisData:
-    """Injecte les ELO historiques résolus et recalcule compare_players à la date de coupure."""
-    pa, pb = match_data.player_a, match_data.player_b
-    pa.elo = stats_engine.get_player_elo_before(pa.name, cutoff_date, match_data.surface)
-    pb.elo = stats_engine.get_player_elo_before(pb.name, cutoff_date, match_data.surface)
-    compare_players(match_data, as_of_date=cutoff_date.strftime("%Y-%m-%d"))
-    return match_data
-
-
-def _log_single_match(match_data: MatchAnalysisData, backtest_res: Any, start: float) -> None:
-    elapsed = round(time.perf_counter() - start, 2)
-    c_val = backtest_res.match_data.get("confluence", "N/A") if backtest_res else "SKIP"
-    print(
-        f"Match: {match_data.player_a.name} vs {match_data.player_b.name} "
-        f"| Status: {c_val} | Time: {elapsed}s"
-    )
+def _match_metadata(html: str, match_url: str, tournament_id: str):
+    """Lit seulement l'identité, le tour et la date ; aucune statistique issue de la page."""
+    soup = BeautifulSoup(html, "lxml")
+    breadcrumb = soup.select_one(".breadcrumbs a[href*='/tournament/']")
+    if not breadcrumb or f"/tournament/{tournament_id}/" not in breadcrumb.get("href", ""):
+        return None
+    names = PlayerExtractor._names_from_title(soup)
+    path_parts = urlsplit(match_url).path.strip("/").split("/")
+    if not names or len(path_parts) != 5 or not extract_match_id(match_url):
+        return None
+    dates = set()
+    for block in extract_match_status_blocks(soup)["time"]:
+        dated = re.search(r"\b(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}", block)
+        if dated:
+            dates.add(dated.group(1))
+    if len(dates) != 1:
+        return None
+    return (*names, dates.pop(), path_parts[-2])
 
 
 async def _analyze_single_match(
-    session: aiohttp.ClientSession,
-    match_url: str,
-    tour_name: str,
-    stats_engine: PointInTimeStats,
-    semaphore: asyncio.Semaphore,
-    engine: BacktestEngine,
-    year: int,
-    gender: str,
+    session: aiohttp.ClientSession, match_url: str, tour_name: str, tournament_id: str,
+    stats_engine: PointInTimeStats, semaphore: asyncio.Semaphore, engine: BacktestEngine,
+    year: int, gender: str,
 ) -> Optional[Any]:
     async with semaphore:
-        try:
-            start = time.perf_counter()
-            match_data = await analyze_match(
-                session,
-                DEFAULT_HEADERS,
-                match_url,
-                [tour_name],
-                elo_data="",
-                enforce_prematch=False,
-            )
-            if not match_data:
-                return None
-
-            pa, pb = match_data.player_a, match_data.player_b
-            hist = engine.odds_provider.get_match_odds(
-                pa.name, pb.name, year, gender, tournament=match_data.tournament
-            )
-            if not hist:
-                return None
-
-            cutoff_date = (
-                pd.to_datetime(hist["date"])
-                if hist.get("date")
-                else pd.Timestamp(f"{year}-01-01")
-            )
-            _apply_historical_elo_and_recompute(match_data, stats_engine, cutoff_date)
-
-            backtest_res = engine.process_match_result(
-                match_url,
-                pa.name,
-                pb.name,
-                match_data.tournament,
-                pa.model_odds,
-                pb.model_odds,
-                elo_a=pa.elo,
-                elo_b=pb.elo,
-                surface_a=pa.win_pct_career_surface,
-                surface_b=pb.win_pct_career_surface,
-                year=year,
-                gender=gender,
-                match_date=hist.get("date"),
-            )
-            _log_single_match(match_data, backtest_res, start)
-            return backtest_res
-        except (
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-            OSError,
-            ValueError,
-            KeyError,
-            IndexError,
-            AttributeError,
-        ) as err:
-            print(f"Error analyzing {match_url}: {err}")
-            return None
+        html = await fetch_with_retry(session, match_url)
+    info = _match_metadata(html, match_url, tournament_id) if html else None
+    if info is None:
+        return None
+    a, b, day, rnd = info
+    return engine.process_archive_fixture(
+        match_url, a, b, tour_name, year, gender, stats_engine, match_date=day, round_name=rnd,
+    )
 
 
 async def _run_matches_batch(
     session: aiohttp.ClientSession,
     matches: List[str],
     tname: str,
+    tournament_id: str,
     stats_engine: PointInTimeStats,
     semaphore: asyncio.Semaphore,
     engine: BacktestEngine,
@@ -156,7 +107,7 @@ async def _run_matches_batch(
 ) -> None:
     tasks = [
         _analyze_single_match(
-            session, m_url, tname, stats_engine, semaphore, engine, year, gender
+            session, m_url, tname, tournament_id, stats_engine, semaphore, engine, year, gender
         )
         for m_url in matches
     ]
@@ -170,12 +121,15 @@ async def run_tournament_backtest(
     gender: str = "atp",
     max_concurrency: int = 3,
     strategy_mode: str = "alpha_5_plus",
+    *, data_dir: str = "backtest/data", output_dir: str = "backtest/results",
 ) -> Dict[str, Any]:
     """Exécute le backtest pour un tournoi spécifique avec ELO historiques."""
     crawler = TournamentCrawler()
-    engine = BacktestEngine(output_dir="backtest/results", strategy_mode=strategy_mode)
+    snapshot = ArchiveSnapshot.capture(data_dir, output_dir, (gender,), year)
+    engine = BacktestEngine(HistoricalOddsProvider(str(snapshot.directory)), output_dir=output_dir,
+                            strategy_mode=strategy_mode)
     semaphore = asyncio.Semaphore(max_concurrency)
-    stats_engine = _load_historical_stats(gender)
+    stats_engine = PointInTimeStats(snapshot.load(gender))
 
     async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
         await login(session)
@@ -183,12 +137,12 @@ async def run_tournament_backtest(
         matches = await crawler.fetch_tournament_matches(session, tournament_id)
         print(f"Found {len(matches)} matches in tournament.\n")
         await _run_matches_batch(
-            session, matches, tournament_name, stats_engine, semaphore, engine, year, gender
+            session, matches, tournament_name, tournament_id, stats_engine, semaphore, engine, year, gender
         )
 
     summary = engine.evaluator.get_summary()
     report_file = f"{tournament_name.replace(' ', '_').lower()}_{year}_backtest.xlsx"
-    saved_path = engine.export_summary(report_file)
+    saved_path = engine.export_summary(report_file, snapshot=snapshot)
     print_backtest_summary(
         summary,
         len(engine.results),
@@ -203,26 +157,29 @@ async def _run_january_tournaments(
     crawler: TournamentCrawler,
     engine: BacktestEngine,
     semaphore: asyncio.Semaphore,
-    stats_engines: Tuple[PointInTimeStats, PointInTimeStats],
+    stats_engines: dict[str, PointInTimeStats],
 ) -> None:
     for tid, tname, gender in JANUARY_2023_TOURNAMENTS:
         print(f"\n>>> Début analyse : {tname} ({gender.upper()}) <<<")
-        stats_engine = stats_engines[0] if gender == "atp" else stats_engines[1]
+        stats_engine = stats_engines[gender]
         matches = await crawler.fetch_tournament_matches(session, tid)
         print(f"Matchs trouvés : {len(matches)}")
         await _run_matches_batch(
-            session, matches, tname, stats_engine, semaphore, engine, year=2023, gender=gender
+            session, matches, tname, tid, stats_engine, semaphore, engine, year=2023, gender=gender
         )
 
 
 async def run_january_2023_backtest(
-    max_concurrency: int = 3, strategy_mode: str = "alpha_5_plus"
+    max_concurrency: int = 3, strategy_mode: str = "alpha_5_plus",
+    *, data_dir: str = "backtest/data", output_dir: str = "backtest/results",
 ) -> Dict[str, Any]:
     """Exécute le backtest consolidé sur tous les tournois de janvier 2023 (ELO historiques)."""
     crawler = TournamentCrawler()
-    engine = BacktestEngine(output_dir="backtest/results", strategy_mode=strategy_mode)
+    snapshot = ArchiveSnapshot.capture(data_dir, output_dir, ("atp", "wta"), 2023)
+    engine = BacktestEngine(HistoricalOddsProvider(str(snapshot.directory)), output_dir=output_dir,
+                            strategy_mode=strategy_mode)
     semaphore = asyncio.Semaphore(max_concurrency)
-    stats_engines = (_load_historical_stats("atp"), _load_historical_stats("wta"))
+    stats_engines = {gender: PointInTimeStats(snapshot.load(gender)) for gender in ("atp", "wta")}
 
     async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
         await login(session)
@@ -233,7 +190,7 @@ async def run_january_2023_backtest(
         await _run_january_tournaments(session, crawler, engine, semaphore, stats_engines)
 
     summary = engine.evaluator.get_summary()
-    saved_path = engine.export_summary("january_2023_consolidated_backtest.xlsx")
+    saved_path = engine.export_summary("january_2023_consolidated_backtest.xlsx", snapshot=snapshot)
     print_backtest_summary(
         summary,
         len(engine.results),

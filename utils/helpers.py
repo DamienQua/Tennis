@@ -94,6 +94,7 @@ async def fetch_with_retry(
     attempts: int = 3,
     backoff_step: float = 1.0,
     raise_on_permanent_http: bool = False,
+    headers: Optional[dict] = None,
 ) -> str:
     """Exécute une requête HTTP asynchrone avec backoff uniquement sur erreurs transitoires.
 
@@ -104,7 +105,7 @@ async def fetch_with_retry(
     for attempt in range(attempts):
         try:
             req = (
-                session.get(url)
+                session.get(url, **({"headers": headers} if headers else {}))
                 if method_upper == "GET"
                 else session.post(url, data=data)
             )
