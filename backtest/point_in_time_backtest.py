@@ -47,7 +47,7 @@ class PointInTimeBacktester:
 
         stats_engine = PointInTimeStats(combined_df)
         target_df = combined_df[
-            (combined_df["Date"].dt.year == year) & (combined_df["Comment"] == "Completed")
+            (combined_df["archive_season"] == year) & (combined_df["Comment"] == "Completed")
         ]
 
         logger.info(

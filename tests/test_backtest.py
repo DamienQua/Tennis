@@ -133,6 +133,22 @@ class TestBacktest(unittest.TestCase):
         self.assertEqual(p_surf_unk, 50.0)
         self.assertEqual(total_unk, 0)
 
+    def test_walkovers_do_not_change_history_but_retirements_do(self):
+        matches = pd.DataFrame([
+            ("2026-11-01", "Zverev A.", "Alcaraz C.", " Walkover "),
+            ("2026-11-03", "Alcaraz C.", "Zverev A.", "Retired"),
+            ("2026-11-05", "Zverev A.", "Alcaraz C.", "W/O"),
+        ], columns=["Date", "Winner", "Loser", "Comment"]).assign(Surface="Hard")
+        stats = PointInTimeStats(matches)
+        day = pd.Timestamp("2026-11-22")
+        self.assertEqual(stats.get_player_elo_before("Alcaraz C.", day, "Hard"), 1516.0)
+        self.assertEqual(stats.get_player_elo_before("Zverev A.", day, "Hard"), 1484.0)
+        profile = stats.get_player_profile_before("Alcaraz C.", day, "Hard")
+        self.assertEqual(profile["matches_last_month"], 1)
+        self.assertEqual(profile["win_pct_last_10"], 100.0)
+        self.assertEqual(stats.get_h2h_before("Alcaraz C.", "Zverev A.", day, "Hard").surface,
+                         (100.0, 0.0))
+
     def test_point_in_time_backtester_alias(self):
         self.assertIs(PointInTimeBacktester, PointInTimeBacktest)
 

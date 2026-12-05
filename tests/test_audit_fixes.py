@@ -200,7 +200,7 @@ def test_p2_trailing_slash_url_deduplication_filter_and_db(tmp_path):
     m2 = MatchAnalysisData(match_url=url_slash, tournament="Turin", surface="Indoor Hard")
     assert db.save_match(m1, daily_file=daily) is True
     assert db.save_match(m2, daily_file=daily) is False
-    assert db.is_match_analyzed(url_slash) is True
+    assert not db.is_match_analyzed(url_slash)  # Une seule ligne, à réessayer faute de données.
 
     alpha_res = {
         "bet_recommended": True,

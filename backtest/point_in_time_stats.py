@@ -54,6 +54,9 @@ class PointInTimeStats:
         current_elo: Dict[Tuple[str, str], float] = {}
 
         for _, row in df_sorted.iterrows():
+            # Un forfait ne crée ni activité ni confrontation ; un abandon joué compte.
+            if str(row.get("Comment", "")).strip().casefold() in {"walkover", "w/o", "wo", "walk-over"}:
+                continue
             match_date = row["Date"]
             surf_key = normalize_surface(str(row.get("Surface", "")))
             winner = str(row.get("Winner", "")).strip().lower()

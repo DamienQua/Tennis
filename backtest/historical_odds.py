@@ -5,6 +5,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 import pandas as pd
+from core.tournament_extractor import parse_tournament_heading
 from utils.helpers import normalize_text
 from utils.player_identity import resolve_name, surname_key
 
@@ -248,6 +249,18 @@ class HistoricalOddsProvider:
         if not matches:
             return None
 
+        # Le tournoi de fin de saison 2026 a eu lieu à Indian Wells. Ce nom
+        # désigne cette édition, pas l'Open de mars dans la même ville.
+        heading = parse_tournament_heading(tournament) if tournament else None
+        title = heading[0] if heading else tournament
+        if (year, gender.lower()) == (2026, "wta") and normalize_text(title or "") in {
+            "indian wells wta champs", "2026 indian wells wta champs",
+        }:
+            tournament = "WTA Finals"
+            matches = [
+                item for item in matches
+                if normalize_text(str(item[0]["Tournament"])) == "wta finals"
+            ]
         return self._disambiguate_matches(matches, tournament, match_date, round_name)
 
     def get_match_odds(

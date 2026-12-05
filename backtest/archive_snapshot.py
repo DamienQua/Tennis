@@ -43,8 +43,13 @@ class ArchiveSnapshot:
         ))
 
     def load(self, circuit: str) -> pd.DataFrame:
-        frames = [pd.read_excel(self.directory / item["archive"]) for item in self.files
-                  if item["archive"].startswith(f"{circuit}_")]
+        frames = []
+        for item in self.files:
+            path = self.directory / item["archive"]
+            if path.name.startswith(f"{circuit}_"):
+                frame = pd.read_excel(path)
+                frame["archive_season"] = int(path.stem[-4:])
+                frames.append(frame)
         if not frames:
             return pd.DataFrame()
         data = pd.concat(frames, ignore_index=True)

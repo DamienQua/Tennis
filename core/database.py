@@ -10,6 +10,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from core.models import MatchAnalysisData
+from strategy.alpha_strategy import MIN_VALID_MODEL_ODDS
 from utils.helpers import canonicalize_match_url, extract_match_id, safe_float
 from utils.player_identity import names_match, resolve_name
 
@@ -19,6 +20,12 @@ DB_FILE = "tennis_ai.db"
 SQL_DUMP_FILE = "tennis_ai_dump.sql"
 LEGACY_REVIEWED_FILE = "Reviewed_Matchs.txt"
 TRACKING_FILE = "Paris_Alpha_5_Plus.xlsx"
+
+_COMPLETE_MATCH = f"""
+    form_stats_valid = 1
+    AND model_odds_a >= {MIN_VALID_MODEL_ODDS} AND model_odds_b >= {MIN_VALID_MODEL_ODDS}
+    AND book_odds_a > 1 AND book_odds_b > 1 AND elo_a > 0 AND elo_b > 0
+"""
 
 EXCEL_HEADERS = [
     "Date Détection",
@@ -128,7 +135,8 @@ class TennisDatabase:
                     elo_a REAL,
                     elo_b REAL,
                     confidence_index REAL,
-                    summary_line TEXT
+                    summary_line TEXT,
+                    form_stats_valid INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS bets (
@@ -154,6 +162,12 @@ class TennisDatabase:
                 );
                 """
             )
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(matches)")}
+            if "form_stats_valid" not in columns:
+                # Les anciennes analyses ne conservaient pas la provenance des stats.
+                # Les cotes et Elo manquants restent détectables dans ces lignes.
+                conn.execute("ALTER TABLE matches ADD COLUMN form_stats_valid INTEGER NOT NULL DEFAULT 1")
             self._migrate_bets_columns(conn)
             if self._is_default_db:
                 self._import_legacy_reviewed(conn)
@@ -215,7 +229,7 @@ class TennisDatabase:
                 match_id = extract_match_id(canon_url)
                 if canon_url in seen_urls or (match_id and match_id in seen_ids):
                     continue
-                if cls._row_exists_in_table(conn, "matches", canon_url):
+                if cls._stored_url(conn, "matches", canon_url) is not None:
                     continue
                 seen_urls.add(canon_url)
                 if match_id:
@@ -235,30 +249,34 @@ class TennisDatabase:
             )
 
     @staticmethod
-    def _row_exists_in_table(conn: sqlite3.Connection, table: str, match_url: str) -> bool:
+    def _stored_url(conn: sqlite3.Connection, table: str, match_url: str) -> Optional[str]:
         canon = canonicalize_match_url(match_url)
         row = conn.execute(
-            f"SELECT 1 FROM {table} WHERE rtrim(match_url, '/') = ? LIMIT 1",
+            f"SELECT match_url FROM {table} WHERE rtrim(match_url, '/') = ? LIMIT 1",
             (canon,),
         ).fetchone()
         if row is not None:
-            return True
+            return row[0]
         match_id = extract_match_id(canon)
         if match_id:
             row_id = conn.execute(
-                f"SELECT 1 FROM {table} WHERE match_url LIKE ? OR match_url LIKE ? LIMIT 1",
+                f"SELECT match_url FROM {table} WHERE match_url LIKE ? OR match_url LIKE ? LIMIT 1",
                 (f"%/match/{match_id}/%", f"%/match/{match_id}"),
             ).fetchone()
-            return row_id is not None
-        return False
+            if row_id:
+                return row_id[0]
+        return None
 
     def is_match_analyzed(self, match_url: str) -> bool:
         with self._session() as conn:
-            return self._row_exists_in_table(conn, "matches", match_url)
+            url = self._stored_url(conn, "matches", match_url)
+            return conn.execute(
+                f"SELECT 1 FROM matches WHERE match_url = ? AND {_COMPLETE_MATCH}", (url,)
+            ).fetchone() is not None
 
     def load_reviewed_urls(self) -> Set[str]:
         with self._session() as conn:
-            rows = conn.execute("SELECT match_url FROM matches").fetchall()
+            rows = conn.execute(f"SELECT match_url FROM matches WHERE {_COMPLETE_MATCH}").fetchall()
             return {canonicalize_match_url(row["match_url"]) for row in rows}
 
     def save_match(self, match: MatchAnalysisData, daily_file: str = "Matchs.txt") -> bool:
@@ -267,18 +285,29 @@ class TennisDatabase:
         summary = match.to_summary_line()
 
         with self._session() as conn:
-            if self._row_exists_in_table(conn, "matches", canon_url):
-                return False
+            # Sérialise le rapprochement par ID et l'écriture (même si le slug change).
+            conn.execute("BEGIN IMMEDIATE")
+            stored_url = self._stored_url(conn, "matches", canon_url)
             cursor = conn.execute(
-                """
-                INSERT OR IGNORE INTO matches (
+                f"""
+                INSERT INTO matches (
                     match_url, analyzed_at, tournament, surface, player_a, player_b,
                     model_odds_a, model_odds_b, book_odds_a, book_odds_b,
-                    elo_a, elo_b, confidence_index, summary_line
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    elo_a, elo_b, confidence_index, summary_line, form_stats_valid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_url) DO UPDATE SET
+                    analyzed_at = excluded.analyzed_at, tournament = excluded.tournament,
+                    surface = excluded.surface, player_a = excluded.player_a, player_b = excluded.player_b,
+                    model_odds_a = excluded.model_odds_a, model_odds_b = excluded.model_odds_b,
+                    book_odds_a = excluded.book_odds_a, book_odds_b = excluded.book_odds_b,
+                    elo_a = excluded.elo_a, elo_b = excluded.elo_b,
+                    confidence_index = excluded.confidence_index, summary_line = excluded.summary_line,
+                    form_stats_valid = excluded.form_stats_valid
+                WHERE NOT COALESCE(({_COMPLETE_MATCH}), 0)
+                  AND (summary_line IS NOT excluded.summary_line OR form_stats_valid != excluded.form_stats_valid)
                 """,
                 (
-                    canon_url,
+                    stored_url or canon_url,
                     datetime.now().isoformat(timespec="seconds"),
                     match.tournament,
                     match.surface,
@@ -292,14 +321,15 @@ class TennisDatabase:
                     pb.elo,
                     match.confidence.final_index,
                     summary,
+                    int(match.has_sufficient_stats()),
                 ),
             )
-            inserted = cursor.rowcount > 0
+            saved = cursor.rowcount > 0
 
-        if inserted:
+        if saved:
             with open(daily_file, "a", encoding="utf-8") as f_daily:
                 f_daily.write(f"{summary}, {canon_url}\n")
-        return inserted
+        return saved
 
     def save_bet(self, match: MatchAnalysisData, alpha_res: Dict[str, Any]) -> bool:
         if not alpha_res.get("bet_recommended"):
@@ -307,7 +337,7 @@ class TennisDatabase:
         canon_url = canonicalize_match_url(match.match_url)
         book_odds = alpha_res["book_odds"]
         with self._session() as conn:
-            if self._row_exists_in_table(conn, "bets", canon_url):
+            if self._stored_url(conn, "bets", canon_url) is not None:
                 return False
             cursor = conn.execute(
                 """

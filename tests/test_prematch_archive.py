@@ -9,6 +9,7 @@ from backtest.archive_match import build_archive_match, rebuild_historical_match
 from backtest.archive_snapshot import ArchiveSnapshot
 from backtest.backtest_engine import BacktestEngine
 from backtest.historical_odds import HistoricalOddsProvider
+from backtest.point_in_time_backtest import PointInTimeBacktester
 from backtest.point_in_time_stats import PointInTimeStats
 from backtest.run_backtest import _analyze_single_match
 from core.models import H2HMetrics, MatchAnalysisData, PlayerStats
@@ -36,6 +37,37 @@ def test_snapshot_is_replayable_after_source_changes(tmp_path):
     assert first.directory != second.directory
     assert len(first.load("atp")) == 4
     assert len(second.load("atp")) == 3
+
+
+def test_backtest_season_includes_december_opener_without_replaying_previous_season(tmp_path):
+    prior = _archive().iloc[:1].assign(Date="2022-12-01")
+    current = _archive().iloc[:2].assign(Date=["2022-12-31", "2023-01-03"])
+    prior.to_excel(tmp_path / "atp_2022.xlsx", index=False)
+    current.to_excel(tmp_path / "atp_2023.xlsx", index=False)
+    tester = PointInTimeBacktester(data_dir=str(tmp_path), output_dir=str(tmp_path / "out"))
+    tester.run_backtest_for_year(2023, "atp")
+    assert [record["date"] for record in tester.records] == ["2022-12-31", "2023-01-03"]
+    assert tester.records[0]["elo_w"] > 1500  # l'historique de 2022 reste disponible
+
+
+def test_indian_wells_wta_champs_matches_only_its_finals_edition(tmp_path):
+    rows = pd.DataFrame([
+        ("2026-03-15", "BNP Paribas Open", "The Final"),
+        ("2026-11-09", "WTA Finals", "Round Robin"),
+        ("2026-11-15", "WTA Finals", "The Final"),
+    ], columns=["Date", "Tournament", "Round"]).assign(Winner="Andreeva M.", Loser="Svitolina E.")
+    rows.to_excel(tmp_path / "wta_2026.xlsx", index=False)
+    rows.iloc[[2]].assign(Date="2025-11-15").to_excel(tmp_path / "wta_2025.xlsx", index=False)
+    provider = HistoricalOddsProvider(str(tmp_path))
+    players = ("Mirra Andreeva", "Elina Svitolina")
+    title = "Indian Wells WTA Champs"
+    for label in (title, "2026 " + title, title + " (USA) - Hard Court"):
+        row, first_won = provider.find_match_row(*players, 2026, "wta", label, "2026-11-15", "f")
+        assert first_won and row["Tournament"] == "WTA Finals"
+    assert provider.find_match_row(*players, 2026, "wta", title, "2026-03-15", "f") is None
+    assert provider.find_match_row(*players, 2026, "wta", title, "2026-11-09", "f") is None
+    assert provider.find_match_row(*players, 2025, "wta", title, "2025-11-15", "f") is None
+    assert provider.find_match_row(*players, 2026, "wta", "Indian Wells", "2026-11-15", "f") is None
 
 
 def test_reconstruction_ignores_target_future_and_scraped_stats():
